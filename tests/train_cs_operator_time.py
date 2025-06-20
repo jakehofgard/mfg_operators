@@ -8,7 +8,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 cs_model = CSModel('operator_train')
 
 # Load data
-data = np.load('data/cs_data.npz')
+data = np.load('data/cs_data_10.npz')
 init_data, flow_data = data['arr_0'], data['arr_1']
 
 # Augment initial parameters and flows by randomly sampling a time step
@@ -39,14 +39,14 @@ mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=Cosine
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=2000)
+mfg_operator.train(epochs=10000)
 mfg_operator.evaluate_test()
 
 # Plot four random examples
 rand_samples = 4
 d = cs_model.NS
 lower_bound = 0.0
-upper_bound = 1.0
+upper_bound = 100.0
 
 rand_inits = generate_samples(rand_samples, d, lower_bound, upper_bound)
 rand_flows = generate_flows(rand_inits, cs_model)
@@ -84,8 +84,8 @@ for i in range(rand_samples):
     axes[i].legend()
 
 plt.tight_layout()
-plt.savefig('plots/cs_mfg_relu_time.png', dpi=200)
+plt.savefig('plots/cs_mfg_relu_time_very_large_cost.png', dpi=200)
 plt.show()
 
 # Save trained model
-mfg_operator.save_model('models/cs_operator_time.pt')
+mfg_operator.save_model('models/cs_operator_time_very_large_cost.pt')

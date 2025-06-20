@@ -3,11 +3,12 @@ from utils.cs_model import CSModel
 from utils.generate_cs_data import generate_samples, generate_flows
 import numpy as np
 import matplotlib.pyplot as plt
+from torch.optim.lr_scheduler import CosineAnnealingLR
 
 cs_model = CSModel('operator_train')
 
 # Load data
-data = np.load('data/cs_data.npz')
+data = np.load('data/cs_data_10.npz')
 init_data, flow_data = data['arr_0'], data['arr_1']
 
 # Set time discretization
@@ -22,18 +23,18 @@ print(f'Output data shape: {flow_data.shape}')
 input_dim = init_data.shape[1]
 output_dim = flow_data.shape[1]
 architecture = [64, 64, 64, 64]
-mfg_operator = MFGOperator(input_dim, architecture, output_dim)
+mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=CosineAnnealingLR, learning_rate=8e-4)
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, flow_data, test_size=0.2, batch_size=32)
-mfg_operator.train(epochs=1000)
+mfg_operator.train(epochs=10000)
 mfg_operator.evaluate_test()
 
 # Plot four random examples
 rand_samples = 4
 d = cs_model.NS
 lower_bound = 0.0
-upper_bound = 1.0
+upper_bound = 10.0
 
 rand_inits = generate_samples(rand_samples, d, lower_bound, upper_bound)
 rand_flows = generate_flows(rand_inits, cs_model)
@@ -63,8 +64,8 @@ for i in range(rand_samples):
     axes[i].legend()
 
 plt.tight_layout()
-plt.savefig('plots/cs_mfg_relu_finer.png', dpi=200)
+plt.savefig('plots/cs_mfg_relu_large_cost.png', dpi=200)
 plt.show()
 
 # Save trained model
-mfg_operator.save_model('models/cs_operator_relu_fine.pt')
+mfg_operator.save_model('models/cs_operator_relu_large_cost.pt')
