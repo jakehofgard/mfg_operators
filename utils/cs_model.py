@@ -130,7 +130,6 @@ class CSModel:
     def solve_HJB(self, mu, cost_param=1):
         new_u = np.zeros((self.Nt + 1, self.NS))
         for iS in range(self.NS):
-            
             new_u[self.Nt][iS] = self.final_cost(iS, c=cost_param)
         for it in range(self.Nt - 1, -1, -1):
             opt_H = np.zeros(self.NS)
