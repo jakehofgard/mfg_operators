@@ -8,7 +8,7 @@ class QuadModel:
             d,
             verbose=False,
             T=10.0,
-            Nt=100,
+            Nt=200,
             a=2,
             a_l=1,
             a_u=3,
@@ -35,11 +35,14 @@ class QuadModel:
         return self.b * (np.sum(np.square(a - 2)) - (a[x] - 2)**2)
     
     def mean_field_cost(self, x, eta):
+        # return 10 * eta[x] if x == 0 or x == self.d - 1 else eta[x]
         return eta[x]
 
-    def final_cost(self, x, eta, theta=0.):
-        state_cost = 1 if x == self.d - 1 else 0
-        return theta * (eta[self.d - 1] + state_cost)
+    def final_cost(self, x, eta, theta):
+        # Minimize distance to two target states
+        state_cost = theta[x]
+        # state_cost = theta[x]
+        return state_cost + eta[x]
 
     def get_Hamiltonian(self, x, p, eta):
         mask_p = p
@@ -67,7 +70,7 @@ class QuadModel:
             new_mu[it + 1] = np.matmul(new_mu[it], np.eye(self.d) + self.Dt * q_t)
         return new_mu
 
-    def solve_HJB(self, mu, theta=0.):
+    def solve_HJB(self, mu, theta):
         new_u = np.zeros((self.Nt + 1, self.d))
         for x in range(self.d):
             new_u[self.Nt][x] = self.final_cost(x, eta=mu[-1], theta=theta)
@@ -79,7 +82,7 @@ class QuadModel:
             new_u[it] = new_u[it + 1] + self.Dt * opt_H
         return new_u
 
-    def picard_iteration(self, mu_0, u_T, theta=0., tol=1e-6):
+    def picard_iteration(self, mu_0, u_T, theta, tol=1e-6):
         mu_init = np.zeros((self.Nt + 1, self.d))
         u_init = np.zeros((self.Nt + 1, self.d))
         for it in range(self.Nt + 1):
@@ -131,7 +134,7 @@ class QuadModel:
             ax.plot(
                 np.linspace(0, self.T, self.Nt + 1), 
                 u[:, x], 
-                label=rf"$u({d})$",
+                label=rf"$u({x})$",
                 color=self.colors[x], 
                 linestyle=self.linestyles[x], 
                 linewidth=self.linewidths[x]

@@ -5,14 +5,15 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-quad_model = QuadModel('operator_train', d=3)
+d = 4
+quad_model = QuadModel('operator_train', d=d)
 
 # Load data
-data = np.load('data/quad_data_d=3.npz')
+data = np.load(f'data/quad_data_d={d}.npz')
 init_data, flow_data = data['arr_0'], data['arr_1']
 
 # Set time discretization
-N = 51
+N = 101
 disc_points = [0] + np.linspace(1, quad_model.Nt, N).astype(int)
 flow_data = flow_data[:, :, disc_points].reshape(flow_data.shape[0], -1)
 
@@ -50,7 +51,9 @@ for i in range(rand_samples):
             label=rf"$u({iS})$",
             color=quad_model.colors[iS], 
             linestyle=quad_model.linestyles[iS], 
-            linewidth=quad_model.linewidths[iS]
+            linewidth=quad_model.linewidths[iS],
+            markersize=4,
+            alpha=0.6
         )
         axes[i].scatter(
             [pt * quad_model.T / quad_model.Nt for pt in disc_points], 

@@ -6,10 +6,11 @@ import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.nn as nn
 
-quad_model = QuadModel('operator_train', d=3)
+d = 4
+quad_model = QuadModel('operator_train', d=4)
 
 # Load data
-data = np.load('data/quad_data_d=3.npz')
+data = np.load(f'data/quad_data_d={d}.npz')
 init_data, flow_data = data['arr_0'], data['arr_1']
 
 # Augment initial parameters and flows by randomly sampling a time step
@@ -17,7 +18,7 @@ ts = np.zeros(init_data.shape[0])
 sampled_flows = np.zeros((flow_data.shape[0], flow_data.shape[1]))
 
 # Ensure that we sample the final time sufficiently often to learn terminal condition
-n_final = 600
+n_final = 400
 
 for i in range(init_data.shape[0]):
     t = np.random.choice(quad_model.Nt)
@@ -40,7 +41,7 @@ mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=Cosine
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=5000)
+mfg_operator.train(epochs=10000)
 mfg_operator.evaluate_test()
 
 # Plot four random examples

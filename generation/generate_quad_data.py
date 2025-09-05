@@ -9,14 +9,14 @@ def unif_simplex_measure(d):
     return pre_normalized / sum(pre_normalized)
 
 def generate_samples(samples, d, lower_bound=0.0, upper_bound=1.0, oversample_zero=False, oversample_ratio=0.2):
-    data = np.zeros((samples, d + 1))
-    for k in range(samples):
-        data[k, 0] = np.random.uniform(lower_bound, upper_bound)
-        data[k, 1:] = unif_simplex_measure(d)
+    data = np.zeros((samples, 2 * d))
+    for i in range(samples):
+        data[i, :d] = np.random.uniform(lower_bound, upper_bound, d)
+        data[i, d:] = unif_simplex_measure(d)
 
     if oversample_zero:
-        for k in range(int(samples * oversample_ratio)):
-            data = np.vstack([data, np.concatenate([[0.], unif_simplex_measure(d)])])
+        for i in range(int(samples * oversample_ratio)):
+            data = np.vstack([data, np.concatenate([np.zeros(d), unif_simplex_measure(d)])])
 
     return data
 
@@ -25,8 +25,8 @@ def generate_flows(init_data, model):
     flow_data = np.zeros((samples, model.d, model.Nt + 1))
 
     for i, sample in enumerate(tqdm(init_data)):
-        theta = sample[0]
-        mu_0 = sample[1:]
+        theta = sample[:model.d]
+        mu_0 = sample[model.d:]
         u_T = np.zeros(model.d)
         _, u = model.picard_iteration(mu_0, u_T, theta=theta)
         flow_data[i, :] = u.T
@@ -34,9 +34,9 @@ def generate_flows(init_data, model):
     return flow_data
 
 if __name__ == '__main__':
-    cs_model = QuadModel(name='gen_data_d=3', d=3)
+    cs_model = QuadModel(name='gen_data_d=4', d=4)
 
-    samples = 1000
+    samples = 2000
     d = cs_model.d
     lower_bound = 0.0
     upper_bound = 1.0
