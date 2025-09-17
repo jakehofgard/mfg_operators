@@ -4,10 +4,10 @@ from generation.generate_quad_data import generate_samples, generate_flows
 import numpy as np
 import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
-import torch.nn as nn
+import torch.optim as optim
 
-d = 4
-quad_model = QuadModel('operator_train', d=4)
+d = 3
+quad_model = QuadModel('operator_train', d=d)
 
 # Load data
 data = np.load(f'data/quad_data_d={d}.npz')
@@ -22,11 +22,15 @@ n_final = 400
 
 for i in range(init_data.shape[0]):
     t = np.random.choice(quad_model.Nt)
+    if i >= init_data.shape[0] - n_final:
+        sampled_flows[i] = flow_data[i, :, quad_model.Nt]
+    else:
+        sampled_flows[i] = flow_data[i, :, t]
     sampled_flows[i] = flow_data[i, :, t]
     ts[i] = t * quad_model.T / quad_model.Nt
 
-ts[-n_final:] = quad_model.T
-sampled_flows[-n_final:] = flow_data[i, :, quad_model.Nt]
+# ts[-n_final:] = quad_model.T
+# sampled_flows[-n_final:] = flow_data[i, :, quad_model.Nt]
 
 init_data = np.hstack((init_data, ts.reshape(-1, 1)))
 
@@ -37,11 +41,11 @@ print(f'Output data shape: {sampled_flows.shape}')
 input_dim = init_data.shape[1]
 output_dim = sampled_flows.shape[1]
 architecture = [64, 64, 64, 64]
-mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=CosineAnnealingLR, learning_rate=8e-4)
+mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=CosineAnnealingLR, optimizer=optim.AdamW, learning_rate=8e-4)
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=10000)
+mfg_operator.train(epochs=2000)
 mfg_operator.evaluate_test()
 
 # Plot four random examples
@@ -86,8 +90,8 @@ for i in range(rand_samples):
     axes[i].legend()
 
 plt.tight_layout()
-plt.savefig('plots/quad_mfg_relu_time.png', dpi=200)
+plt.savefig(f'plots/quad_mfg_relu_time_d={d}.png', dpi=200)
 plt.show()
 
 # Save trained model
-mfg_operator.save_model('models/quad_operator_time.pt')
+mfg_operator.save_model(f'models/quad_operator_time_d={d}.pt')

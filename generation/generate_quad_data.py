@@ -34,14 +34,15 @@ def generate_flows(init_data, model):
     return flow_data
 
 if __name__ == '__main__':
-    cs_model = QuadModel(name='gen_data_d=4', d=4)
+    d = 50
+    Nt = 200
+    cs_model = QuadModel(name=f'gen_data_d={d}', d=d, Nt=Nt)
 
-    samples = 2000
-    d = cs_model.d
+    samples = 4000
     lower_bound = 0.0
     upper_bound = 1.0
 
-    os_zero = True
+    os_zero = False
     os_ratio = 0.2
 
     init_data = generate_samples(samples, d, lower_bound, upper_bound, oversample_zero=os_zero, oversample_ratio=os_ratio)

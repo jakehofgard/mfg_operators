@@ -14,7 +14,7 @@ init_data, flow_data = data['arr_0'], data['arr_1']
 
 # Set time discretization
 N = 101
-disc_points = [0] + np.linspace(1, quad_model.Nt, N).astype(int)
+disc_points = np.concatenate([[0], np.linspace(1, quad_model.Nt, N).astype(int)])
 flow_data = flow_data[:, :, disc_points].reshape(flow_data.shape[0], -1)
 
 print(f'Input data shape: {init_data.shape}')
@@ -67,8 +67,8 @@ for i in range(rand_samples):
     axes[i].legend()
 
 plt.tight_layout()
-plt.savefig('plots/quad_mfg_relu.png', dpi=200)
+plt.savefig(f'plots/quad_mfg_relu_d={d}.png', dpi=200)
 plt.show()
 
 # Save trained model
-mfg_operator.save_model('models/quad_operator_relu.pt')
+mfg_operator.save_model(f'models/quad_operator_relu_d={d}.pt')

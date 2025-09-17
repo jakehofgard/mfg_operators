@@ -27,21 +27,21 @@ class QuadModel:
         self.b = b
         self.states = np.arange(d)
 
-        self.colors = ['black', 'red', 'green', 'blue']
-        self.linestyles = ['-', '--', ':', '-.']
-        self.linewidths = [2, 2, 5, 2]
+        self.colors = ['black', 'red', 'green', 'blue', 'orange', 'purple', 'brown', 'pink', 'gray', 'olive']
+        self.linestyles = ['-', '--', ':', '-.', (0, (1, 1)), (0, (5, 1)), (0, (3, 5, 1, 5)), (0, (5, 10)), (0, (1, 10)), (0, (3, 1, 1, 1))]
+        self.linewidths = [2, 2, 5, 2, 2, 2, 2, 2, 2, 2]
+        # self.linestyles = ['-', '--', ':', '-.']
+        # self.linewidths = [2, 2, 5, 2]
 
     def running_cost(self, x, a):
         return self.b * (np.sum(np.square(a - 2)) - (a[x] - 2)**2)
     
     def mean_field_cost(self, x, eta):
-        # return 10 * eta[x] if x == 0 or x == self.d - 1 else eta[x]
-        return eta[x]
+        return 10 * eta[x] if x == 0 or x == self.d - 1 else eta[x]
+        # return eta[x]
 
     def final_cost(self, x, eta, theta):
-        # Minimize distance to two target states
         state_cost = theta[x]
-        # state_cost = theta[x]
         return state_cost + eta[x]
 
     def get_Hamiltonian(self, x, p, eta):
