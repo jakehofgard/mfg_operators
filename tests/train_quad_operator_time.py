@@ -5,6 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
+import torch.nn as nn
 
 d = 3
 quad_model = QuadModel('operator_train', d=d)
@@ -42,7 +43,7 @@ print(f'Output data shape: {sampled_flows.shape}')
 input_dim = init_data.shape[1]
 output_dim = sampled_flows.shape[1]
 architecture = [64, 64, 64, 64]
-mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=CosineAnnealingLR, optimizer=optim.AdamW, learning_rate=8e-4)
+mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=CosineAnnealingLR, optimizer=optim.Adam, learning_rate=8e-4)
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)

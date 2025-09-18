@@ -35,13 +35,9 @@ class QuadModel:
         return self.b * (np.sum(np.square(a - 2)) - (a[x] - 2)**2)
     
     def mean_field_cost(self, x, eta):
-        # return 2 * eta[x] if x == 0 or x == self.d - 1 else eta[x]
         return eta[x]
 
     def final_cost(self, x, eta, theta):
-        state_cost = theta[x]
-        if x == 0 or x == self.d - 1:
-            state_cost -= 1
         return theta[x] + eta[x]
 
     def get_Hamiltonian(self, x, p, eta):
