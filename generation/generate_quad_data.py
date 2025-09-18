@@ -34,7 +34,7 @@ def generate_flows(init_data, model):
     return flow_data
 
 if __name__ == '__main__':
-    d = 50
+    d = 4
     Nt = 200
     cs_model = QuadModel(name=f'gen_data_d={d}', d=d, Nt=Nt)
 

@@ -18,14 +18,15 @@ ts = np.zeros(init_data.shape[0])
 sampled_flows = np.zeros((flow_data.shape[0], flow_data.shape[1]))
 
 # Ensure that we sample the final time sufficiently often to learn terminal condition
-n_final = 400
+n_final = 2000
 
 for i in range(init_data.shape[0]):
     t = np.random.choice(quad_model.Nt)
-    if i >= init_data.shape[0] - n_final:
-        sampled_flows[i] = flow_data[i, :, quad_model.Nt]
-    else:
-        sampled_flows[i] = flow_data[i, :, t]
+    # if i >= init_data.shape[0] - n_final:
+    #     p = np.random.choice(4)
+    #     sampled_flows[i] = flow_data[i, :, quad_model.Nt - p]
+    # else:
+    #     sampled_flows[i] = flow_data[i, :, t]
     sampled_flows[i] = flow_data[i, :, t]
     ts[i] = t * quad_model.T / quad_model.Nt
 

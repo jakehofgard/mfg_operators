@@ -5,7 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-d = 4
+d = 3
 quad_model = QuadModel('operator_train', d=d)
 
 # Load data
