@@ -5,7 +5,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-d = 3
+d = 50
+
 quad_model = QuadModel('operator_train', d=d)
 
 # Load data
@@ -31,8 +32,11 @@ mfg_operator.split_data(init_data, flow_data, test_size=0.2, batch_size=32)
 mfg_operator.train(epochs=1000)
 mfg_operator.evaluate_test()
 
+# Save trained model
+mfg_operator.save_model(f'models/quad_operator_relu_d={d}.pt')
+
 # Plot four random examples
-rand_samples = 4
+rand_samples = 2
 d = quad_model.d
 lower_bound = 0.0
 upper_bound = 1.0
@@ -52,23 +56,22 @@ for i in range(rand_samples):
             color=quad_model.colors[iS], 
             linestyle=quad_model.linestyles[iS], 
             linewidth=quad_model.linewidths[iS],
-            markersize=4,
-            alpha=0.6
+            
         )
         axes[i].scatter(
             [pt * quad_model.T / quad_model.Nt for pt in disc_points], 
             pred[:, iS], 
             label=rf"$\hat{{u}}({iS})$",
-            color=quad_model.colors[iS]
+            color=quad_model.colors[iS],
+            s=8,
+            alpha=0.6
         )
 
     axes[i].set_xlabel('Time ($t$)')
     axes[i].set_ylabel(r'$u$')
-    axes[i].legend()
+    if d < 5:
+        axes[i].legend()
 
 plt.tight_layout()
 plt.savefig(f'plots/quad_mfg_relu_d={d}.png', dpi=200)
 plt.show()
-
-# Save trained model
-mfg_operator.save_model(f'models/quad_operator_relu_d={d}.pt')

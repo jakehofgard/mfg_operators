@@ -29,7 +29,7 @@ fig, axes = plt.subplots(1, init_data.shape[0], figsize=(20, 5))
 for i in range(init_data.shape[0]):
     preds = np.zeros((cs_model.NS, len(times)))
     for time in times:
-        preds[:, int(time * cs_model.Nt / cs_model.T)] = mfg_operator.predict(np.append(init_data[i], time))
+        preds[:, round(time * cs_model.Nt / cs_model.T)] = mfg_operator.predict(np.append(init_data[i], time))
     for iS in range(cs_model.NS):
         axes[i].plot(
             np.linspace(0, cs_model.T, cs_model.Nt + 1), 

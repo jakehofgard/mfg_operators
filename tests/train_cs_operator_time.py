@@ -58,7 +58,7 @@ fig, axes = plt.subplots(1, rand_samples, figsize=(20, 5))
 for i in range(rand_samples):
     preds = np.zeros((cs_model.NS, len(times)))
     for time in times:
-        preds[:, int(time * cs_model.Nt / cs_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
+        preds[:, round(time * cs_model.Nt / cs_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
     for iS in range(cs_model.NS):
         axes[i].plot(
             times,

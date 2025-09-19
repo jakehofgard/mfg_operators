@@ -7,7 +7,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 import torch.nn as nn
 
-d = 3
+d = 5
 quad_model = QuadModel('operator_train', d=d)
 
 # Load data
@@ -18,21 +18,10 @@ init_data, flow_data = data['arr_0'], data['arr_1']
 ts = np.zeros(init_data.shape[0])
 sampled_flows = np.zeros((flow_data.shape[0], flow_data.shape[1]))
 
-# Ensure that we sample the final time sufficiently often to learn terminal condition
-n_final = 2000
-
 for i in range(init_data.shape[0]):
-    t = np.random.choice(quad_model.Nt)
-    # if i >= init_data.shape[0] - n_final:
-    #     p = np.random.choice(4)
-    #     sampled_flows[i] = flow_data[i, :, quad_model.Nt - p]
-    # else:
-    #     sampled_flows[i] = flow_data[i, :, t]
+    t = np.random.choice(quad_model.Nt + 1)
     sampled_flows[i] = flow_data[i, :, t]
     ts[i] = t * quad_model.T / quad_model.Nt
-
-# ts[-n_final:] = quad_model.T
-# sampled_flows[-n_final:] = flow_data[i, :, quad_model.Nt]
 
 init_data = np.hstack((init_data, ts.reshape(-1, 1)))
 
@@ -42,12 +31,20 @@ print(f'Output data shape: {sampled_flows.shape}')
 # Initialize MFGOperator
 input_dim = init_data.shape[1]
 output_dim = sampled_flows.shape[1]
-architecture = [64, 64, 64, 64]
-mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=CosineAnnealingLR, optimizer=optim.Adam, learning_rate=8e-4)
+architecture = 4 * [64]
+mfg_operator = MFGOperator(
+    input_dim, 
+    architecture, 
+    output_dim, 
+    scheduler=CosineAnnealingLR, 
+    optimizer=optim.AdamW,
+    loss_function=nn.SmoothL1Loss(reduction='sum'),
+    learning_rate=8e-4
+)
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=2000)
+mfg_operator.train(epochs=8000)
 mfg_operator.evaluate_test()
 
 # Plot four random examples
@@ -66,7 +63,7 @@ fig, axes = plt.subplots(1, rand_samples, figsize=(20, 5))
 for i in range(rand_samples):
     preds = np.zeros((quad_model.d, len(times)))
     for time in times:
-        preds[:, int(time * quad_model.Nt / quad_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
+        preds[:, round(time * quad_model.Nt / quad_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
     for iS in range(quad_model.d):
         axes[i].plot(
             times,

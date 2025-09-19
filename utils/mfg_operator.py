@@ -32,10 +32,14 @@ class MFGOperator:
         layers = []
         input_dim = self.input_dim
         for hidden_units in self.architecture:
-            layers.append(nn.Linear(input_dim, hidden_units))
+            linear = nn.Linear(input_dim, hidden_units)
+            nn.init.xavier_uniform_(linear.weight)
+            layers.append(linear)
             layers.append(self.activation)
             input_dim = hidden_units
-        layers.append(nn.Linear(input_dim, self.output_dim))
+        final_linear = nn.Linear(input_dim, self.output_dim)
+        nn.init.xavier_uniform_(final_linear.weight)
+        layers.append(final_linear)
         return nn.Sequential(*layers)
 
     def split_data(self, X, y, test_size=0.2, batch_size=32, random_state=42):
