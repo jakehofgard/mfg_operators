@@ -36,12 +36,12 @@ def generate_flows(init_data, model):
 if __name__ == '__main__':
     cs_model = CSModel('gen_data')
 
-    samples = 1000
+    samples = 2000
     d = cs_model.NS
     lower_bound = 0.0
-    upper_bound = 100.0
+    upper_bound = 10.0
 
-    os_zero = True
+    os_zero = False
     os_ratio = 0.2
 
     init_data = generate_samples(samples, d, lower_bound, upper_bound, oversample_zero=os_zero, oversample_ratio=os_ratio)
@@ -50,4 +50,4 @@ if __name__ == '__main__':
     flow_data = generate_flows(init_data, cs_model)
 
     # Save data
-    np.savez('data/cs_data_100', init_data, flow_data)
+    np.savez('data/cs_data_10', init_data, flow_data)

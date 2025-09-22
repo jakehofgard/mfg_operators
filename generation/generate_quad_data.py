@@ -34,11 +34,11 @@ def generate_flows(init_data, model):
     return flow_data
 
 if __name__ == '__main__':
-    d = 50
+    d = 20
     Nt = 200
     cs_model = QuadModel(name=f'gen_data_d={d}', d=d, Nt=Nt)
 
-    samples = 4000
+    samples = 20000
     lower_bound = 0.0
     upper_bound = 1.0
 

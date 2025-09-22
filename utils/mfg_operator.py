@@ -1,30 +1,85 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR
+
 from tqdm import trange
 from sklearn.model_selection import train_test_split
 
+class ResidualBlock(nn.Module):
+    def __init__(self, dim, hidden=64, activation=nn.ReLU, norm=True, dropout=0.0):
+        super().__init__()
+        h = hidden or dim
+        layers = [nn.Linear(dim, h)]
+        if norm:
+            layers.append(nn.LayerNorm(h))
+        layers.append(activation())
+        layers.append(nn.Linear(h, dim))
+        self.net = nn.Sequential(*layers)
+        self.shortcut = nn.Identity()
+        self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+
+    def forward(self, x):
+        out = self.net(x)
+        out = self.dropout(out)
+        return x + out 
+
+class ResNetMLP(nn.Module):
+    def __init__(self, input_dim, output_dim,
+                 width=128, depth=4,
+                 activation=nn.ReLU, dropout=0.0):
+        super().__init__()
+        self.in_layer = nn.Linear(input_dim, width)
+
+        blocks = []
+        for _ in range(depth):
+            blocks.append(ResidualBlock(width, activation=activation,
+                                        norm=True, dropout=dropout))
+        self.blocks = nn.Sequential(*blocks)
+
+        self.out_norm = nn.LayerNorm(width)
+        self.out_layer = nn.Linear(width, output_dim)
+
+    def forward(self, x):
+        x = F.relu(self.in_layer(x))
+        x = self.blocks(x)
+        x = self.out_norm(x)
+        return self.out_layer(x)
+
 class MFGOperator:
     def __init__(
-            self, 
+            self,
             input_dim, 
             architecture, 
             output_dim,
+            resnet=False,
             loss_function=nn.MSELoss(reduction='sum'),
-            activation = nn.ReLU(),
-            optimizer = optim.Adam,
-            scheduler = CosineAnnealingLR,
+            activation=nn.ReLU(),
+            optimizer=optim.Adam,
+            scheduler=CosineAnnealingLR,
             learning_rate=1e-4
         ):
         self.input_dim = input_dim
+        self.resnet = resnet
         self.architecture = architecture
         self.output_dim = output_dim
         self.learning_rate = learning_rate
         self.device = torch.device('mps' if torch.backends.mps.is_available() else 'cpu')
         self.criterion = loss_function
         self.activation = activation
-        self.model = self._build_model().to(self.device)
+        if self.resnet == True:
+                self.model = ResNetMLP(
+                input_dim=self.input_dim,
+                output_dim=self.output_dim,
+                width=architecture.get('width', 128),
+                depth=architecture.get('depth', 4),
+                activation=nn.ReLU,
+                dropout=architecture.get('dropout', 0.0)
+            ).to(self.device)
+        else:
+            self.model = self._build_model().to(self.device)
+
         self.optimizer = optimizer(self.model.parameters(), lr=self.learning_rate)
         self.scheduler = scheduler
 

@@ -7,7 +7,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 import torch.nn as nn
 
-d = 20
+d = 10
 quad_model = QuadModel('operator_train', d=d)
 
 # Load data

@@ -7,7 +7,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 import torch.nn as nn
 
-d = 5
+d = 20
 quad_model = QuadModel('operator_train', d=d)
 
 # Load data
@@ -32,10 +32,21 @@ print(f'Output data shape: {sampled_flows.shape}')
 input_dim = init_data.shape[1]
 output_dim = sampled_flows.shape[1]
 architecture = 4 * [64]
+# mfg_operator = MFGOperator(
+#     input_dim, 
+#     architecture, 
+#     output_dim, 
+#     scheduler=CosineAnnealingLR, 
+#     optimizer=optim.AdamW,
+#     loss_function=nn.SmoothL1Loss(reduction='sum'),
+#     learning_rate=8e-4
+# )
+
 mfg_operator = MFGOperator(
-    input_dim, 
-    architecture, 
-    output_dim, 
+    input_dim=input_dim,
+    architecture={'width': 128, 'depth': 4, 'dropout': 0.05},
+    output_dim=output_dim,
+    resnet=True,
     scheduler=CosineAnnealingLR, 
     optimizer=optim.AdamW,
     loss_function=nn.SmoothL1Loss(reduction='sum'),
@@ -44,7 +55,7 @@ mfg_operator = MFGOperator(
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=8000)
+mfg_operator.train(epochs=500)
 mfg_operator.evaluate_test()
 
 # Plot four random examples
@@ -60,11 +71,14 @@ times = np.linspace(0, quad_model.T, quad_model.Nt + 1)
 
 fig, axes = plt.subplots(1, rand_samples, figsize=(20, 5))
 
+# Save trained model
+mfg_operator.save_model(f'models/quad_operator_time_d={d}.pt')
+
 for i in range(rand_samples):
     preds = np.zeros((quad_model.d, len(times)))
     for time in times:
         preds[:, round(time * quad_model.Nt / quad_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
-    for iS in range(quad_model.d):
+    for iS in range(np.min([quad_model.d, 10])):
         axes[i].plot(
             times,
             rand_flows[i, iS, :], 
@@ -86,11 +100,9 @@ for i in range(rand_samples):
 
     axes[i].set_xlabel('Time ($t$)')
     axes[i].set_ylabel(r'$u$')
-    axes[i].legend()
+    if d < 5:
+        axes[i].legend()
 
 plt.tight_layout()
 plt.savefig(f'plots/quad_mfg_relu_time_d={d}.png', dpi=200)
 plt.show()
-
-# Save trained model
-mfg_operator.save_model(f'models/quad_operator_time_d={d}.pt')
