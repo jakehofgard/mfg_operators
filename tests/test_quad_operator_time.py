@@ -37,7 +37,7 @@ resnet = False
 
 # Plot four random examples
 n_trials = 5
-rand_samples = 3
+rand_samples = 1
 d = quad_model.d
 lower_bound = 0.
 upper_bound = 1.
@@ -47,37 +47,39 @@ rand_flows = generate_flows(rand_inits, quad_model)
 
 times = np.linspace(0, quad_model.T, quad_model.Nt + 1)
 
-fig, axes = plt.subplots(1, rand_samples, figsize=(20, 5))
+fig, axes = plt.subplots(1, rand_samples, figsize=(6, 6))
+if rand_samples == 1:
+    axes = [axes]
 
 for i in range(rand_samples):
     preds = np.zeros((n_trials, quad_model.d, len(times)))
     for trial in range(n_trials):
-      if resnet:
-        mfg_operator = MFGOperator(
-            input_dim=input_dim,
-            architecture={'width': 128, 'depth': 4, 'dropout': 0.05},
-            output_dim=output_dim,
-            resnet=True,
-            scheduler=CosineAnnealingLR,
-            optimizer=optim.AdamW,
-            loss_function=nn.SmoothL1Loss(reduction='sum'),
-            learning_rate=8e-4
-        )
-        mfg_operator.load_model(f'a100_results/quad_operator_time_d={d}_trial={trial}_resnet.pt')
-      else:
-        mfg_operator = MFGOperator(
-            input_dim=input_dim,
-            architecture=4 * [128],
-            output_dim=output_dim,
-            resnet=False,
-            scheduler=CosineAnnealingLR,
-            optimizer=optim.AdamW,
-            loss_function=nn.SmoothL1Loss(reduction='sum'),
-            learning_rate=8e-4
-        )
-        mfg_operator.load_model(f'a100_results/quad_operator_time_d={d}_trial={trial}.pt')
-      for time in times:
-          preds[trial, :, round(time * quad_model.Nt / quad_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
+        if resnet:
+            mfg_operator = MFGOperator(
+                input_dim=input_dim,
+                architecture={'width': 128, 'depth': 4, 'dropout': 0.05},
+                output_dim=output_dim,
+                resnet=True,
+                scheduler=CosineAnnealingLR,
+                optimizer=optim.AdamW,
+                loss_function=nn.SmoothL1Loss(reduction='sum'),
+                learning_rate=8e-4
+            )
+            mfg_operator.load_model(f'a100_results/quad_operator_time_d={d}_trial={trial}_resnet.pt')
+        else:
+            mfg_operator = MFGOperator(
+                input_dim=input_dim,
+                architecture=4 * [128],
+                output_dim=output_dim,
+                resnet=False,
+                scheduler=CosineAnnealingLR,
+                optimizer=optim.AdamW,
+                loss_function=nn.SmoothL1Loss(reduction='sum'),
+                learning_rate=8e-4
+            )
+            mfg_operator.load_model(f'a100_results/quad_operator_time_d={d}_trial={trial}.pt')
+        for time in times:
+            preds[trial, :, round(time * quad_model.Nt / quad_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
     for iS in range(0, np.min([quad_model.d, 10]), 1):
         axes[i].set_ylim([0., 1.])
         axes[i].plot(
@@ -111,9 +113,9 @@ for i in range(rand_samples):
     axes[i].set_xlabel('Time ($t$)')
     axes[i].set_ylabel(r'$u$')
     if d <= 5:
-      axes[i].legend(loc='lower left')
+        axes[i].legend(loc='lower left')
 
 plt.tight_layout()
 resnet_flag = '_resnet' if resnet else ''
-plt.savefig(f'plots/quad_mfg_relu_time_d={d}_avg{resnet_flag}.png', dpi=200)
+plt.savefig(f'plots/quad_mfg_relu_time_d={d}_avg{resnet_flag}_single.png', dpi=200)
 # plt.show()
