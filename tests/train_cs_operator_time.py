@@ -36,7 +36,8 @@ mfg_operator = MFGOperator(input_dim, architecture, output_dim, optimizer=AdamW,
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=2000)
+# mfg_operator.train(epochs=2000)
+mfg_operator.load_model('models/cs_operator_time_theta=10.pt')
 mfg_operator.evaluate_test()
 
 # Plot four random examples
@@ -82,7 +83,7 @@ for i in range(rand_samples):
     axes[i].legend()
 
 plt.tight_layout()
-plt.savefig('plots/cs_mfg_relu_time_theta=10.png', dpi=200)
+plt.savefig('plots/cs_mfg_relu_time_theta=10.pdf', dpi=200)
 plt.show()
 
 # Save trained model

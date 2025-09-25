@@ -120,5 +120,5 @@ for i in range(rand_samples):
 
 plt.tight_layout()
 resnet_flag = '_resnet' if resnet else ''
-plt.savefig(f'plots/quad_mfg_relu_time_d={d}_avg{resnet_flag}_single.png', dpi=200)
+plt.savefig(f'plots/quad_mfg_relu_time_d={d}_avg{resnet_flag}_single.pdf', dpi=200)
 # plt.show()
