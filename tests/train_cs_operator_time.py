@@ -3,6 +3,8 @@ from utils.cs_model import CSModel
 from utils.generate_cs_data import generate_samples, generate_flows
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams.update({'font.size': 12})
+
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.optim import AdamW
 
@@ -34,11 +36,11 @@ mfg_operator = MFGOperator(input_dim, architecture, output_dim, optimizer=AdamW,
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, sampled_flows, test_size=0.2, batch_size=64)
-mfg_operator.train(epochs=6000)
+mfg_operator.train(epochs=2000)
 mfg_operator.evaluate_test()
 
-# Plot three random examples
-rand_samples = 3
+# Plot four random examples
+rand_samples = 4
 d = cs_model.NS
 lower_bound = 0.0
 upper_bound = 10.0
@@ -55,7 +57,6 @@ for i in range(rand_samples):
     for time in times:
         preds[:, round(time * cs_model.Nt / cs_model.T)] = mfg_operator.predict(np.append(rand_inits[i], time))
     for iS in range(cs_model.NS):
-        axes[i].set_ylim([0., 10.])
 
         axes[i].plot(
             times,
@@ -72,7 +73,7 @@ for i in range(rand_samples):
             label=rf"$\hat{{u}}({cs_model.get_state(iS)})$",
             color=cs_model.colors[iS], 
             linestyle=cs_model.linestyles[iS], 
-            linewidth=4,
+            linewidth=6,
             alpha=0.5
         )
 

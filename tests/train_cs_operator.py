@@ -3,6 +3,7 @@ from utils.cs_model import CSModel
 from utils.generate_cs_data import generate_samples, generate_flows
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams.update({'font.size': 14})
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 cs_model = CSModel('operator_train')
@@ -27,7 +28,7 @@ mfg_operator = MFGOperator(input_dim, architecture, output_dim, scheduler=Cosine
 
 # Split train/test data and train operator
 mfg_operator.split_data(init_data, flow_data, test_size=0.2, batch_size=32)
-mfg_operator.train(epochs=10000)
+mfg_operator.train(epochs=1000)
 mfg_operator.evaluate_test()
 
 # Plot four random examples

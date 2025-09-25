@@ -3,6 +3,8 @@ from utils.quadratic_model import QuadModel
 from generation.generate_quad_data import generate_samples, generate_flows
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams.update({'font.size': 16})
+
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 import torch.nn as nn
@@ -67,9 +69,10 @@ for i in range(rand_samples):
             )
             mfg_operator.load_model(f'a100_results/quad_operator_time_d={d}_trial={trial}_resnet.pt')
         else:
+            width = 64 if d < 10 else 128
             mfg_operator = MFGOperator(
                 input_dim=input_dim,
-                architecture=4 * [128],
+                architecture=4 * [width],
                 output_dim=output_dim,
                 resnet=False,
                 scheduler=CosineAnnealingLR,
@@ -112,7 +115,7 @@ for i in range(rand_samples):
 
     axes[i].set_xlabel('Time ($t$)')
     axes[i].set_ylabel(r'$u$')
-    if d <= 5:
+    if d < 5:
         axes[i].legend(loc='lower left')
 
 plt.tight_layout()

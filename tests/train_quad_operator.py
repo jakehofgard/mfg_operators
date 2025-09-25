@@ -5,7 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-d = 50
+d = 3
 
 quad_model = QuadModel('operator_train', d=d)
 
@@ -63,13 +63,13 @@ for i in range(rand_samples):
             pred[:, iS], 
             label=rf"$\hat{{u}}({iS})$",
             color=quad_model.colors[iS],
-            s=8,
-            alpha=0.6
+            s=12,
+            alpha=0.7
         )
 
     axes[i].set_xlabel('Time ($t$)')
     axes[i].set_ylabel(r'$u$')
-    if d < 5:
+    if d <= 5:
         axes[i].legend()
 
 plt.tight_layout()

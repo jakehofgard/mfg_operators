@@ -17,7 +17,6 @@ class ResidualBlock(nn.Module):
         layers.append(activation())
         layers.append(nn.Linear(h, dim))
         self.net = nn.Sequential(*layers)
-        self.shortcut = nn.Identity()
         self.dropout = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
 
     def forward(self, x):

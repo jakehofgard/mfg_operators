@@ -7,7 +7,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 import torch.optim as optim
 import torch.nn as nn
 
-d = 10
+d = 20
 quad_model = QuadModel('operator_train', d=d)
 
 # Load data
@@ -61,7 +61,7 @@ for i in range(rand_samples):
             pred[:, iS], 
             label=rf"$\hat{{u}}({iS})$",
             color=quad_model.colors[iS],
-            s=12,
+            s=20,
             alpha=0.6
         )
 
