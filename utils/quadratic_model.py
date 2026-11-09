@@ -47,15 +47,15 @@ class QuadModel:
         return H + self.mean_field_cost(x, eta)
 
     def get_gamma_hat(self, p):
-        return np.clip(-(p / ( (self.a_u - self.a_l) * self.b)) + self.a, self.a_l, self.a_u)
+        return np.clip(-(p / ((self.a_u - self.a_l) * self.b)) + self.a, self.a_l, self.a_u)
     
     def get_q_t(self, mu_t, u_t):
         q_t = np.zeros((self.d, self.d))
         for x in range(self.d):
             q_t[x] = self.get_gamma_hat(u_t - u_t[x])
 
-        for x in range(0, self.d):
-            q_t[x, x] = -np.sum(q_t[x])
+        for x in range(self.d):
+            q_t[x, x] = -np.sum(q_t[x, :x]) - np.sum(q_t[x, x + 1:])
         return q_t
     
     def solve_KFP(self, mu, u):
@@ -63,7 +63,7 @@ class QuadModel:
         new_mu[0] = mu[0]
         for it in range(0, self.Nt):
             q_t = self.get_q_t(mu[it], u[it])
-            new_mu[it + 1] = np.matmul(new_mu[it], np.eye(self.d) + self.Dt * q_t)
+            new_mu[it + 1] = np.matmul(np.eye(self.d) + self.Dt * q_t, new_mu[it])
         return new_mu
 
     def solve_HJB(self, mu, theta):

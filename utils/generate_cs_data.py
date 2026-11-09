@@ -23,15 +23,17 @@ def generate_samples(samples, d, lower_bound=0.0, upper_bound=1.0, oversample_ze
 def generate_flows(init_data, model):
     samples = init_data.shape[0]
     flow_data = np.zeros((samples, model.NS, model.Nt + 1))
+    mu_data = np.zeros((samples, model.NS, model.Nt + 1))
 
     for i, sample in enumerate(tqdm(init_data)):
         cost_param = sample[0]
         mu_0 = sample[1:]
         u_T = np.zeros(model.NS)
-        _, u = model.picard_iteration(mu_0, u_T, cost_param=cost_param)
+        mu, u = model.picard_iteration(mu_0, u_T, cost_param=cost_param)
         flow_data[i, :] = u.T
+        mu_data[i, :] = mu.T
 
-    return flow_data
+    return flow_data, mu_data
 
 if __name__ == '__main__':
     cs_model = CSModel('gen_data')
@@ -47,7 +49,7 @@ if __name__ == '__main__':
     init_data = generate_samples(samples, d, lower_bound, upper_bound, oversample_zero=os_zero, oversample_ratio=os_ratio)
     print(f'Sampled {samples + os_zero * os_ratio * samples} initializations, solving MFG systems')
 
-    flow_data = generate_flows(init_data, cs_model)
+    flow_data, mu_data = generate_flows(init_data, cs_model)
 
     # Save data
     np.savez('data/cs_data_100', init_data, flow_data)

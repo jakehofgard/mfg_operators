@@ -23,15 +23,17 @@ def generate_samples(samples, d, lower_bound=0.0, upper_bound=1.0, oversample_ze
 def generate_flows(init_data, model):
     samples = init_data.shape[0]
     flow_data = np.zeros((samples, model.d, model.Nt + 1))
+    mu_data = np.zeros((samples, model.d, model.Nt + 1))
 
     for i, sample in enumerate(tqdm(init_data)):
         cost_param = sample[0]
         mu_0 = sample[1:]
         u_T = np.zeros(model.d)
-        _, u = model.picard_iteration(mu_0, u_T, cost_param=cost_param)
+        mu, u = model.picard_iteration(mu_0, u_T, cost_param=cost_param)
         flow_data[i, :] = u.T
+        mu_data[i, :] = mu.T
 
-    return flow_data
+    return flow_data, mu_data
 
 if __name__ == '__main__':
     cs_model = QuadModel(name='gen_data_d=3', d=3)

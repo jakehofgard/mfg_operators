@@ -23,22 +23,24 @@ def generate_samples(samples, d, lower_bound=0.0, upper_bound=1.0, oversample_ze
 def generate_flows(init_data, model):
     samples = init_data.shape[0]
     flow_data = np.zeros((samples, model.d, model.Nt + 1))
+    mu_data = np.zeros((samples, model.d, model.Nt + 1))
 
     for i, sample in enumerate(tqdm(init_data)):
         theta = sample[:model.d]
         mu_0 = sample[model.d:]
         u_T = np.zeros(model.d)
-        _, u = model.picard_iteration(mu_0, u_T, theta=theta)
+        mu, u = model.picard_iteration(mu_0, u_T, theta=theta)
         flow_data[i, :] = u.T
+        mu_data[i, :] = mu.T
 
-    return flow_data
+    return flow_data, mu_data
 
 if __name__ == '__main__':
-    d = 20
+    d = 3
     Nt = 200
-    cs_model = QuadModel(name=f'gen_data_d={d}', d=d, Nt=Nt)
+    model = QuadModel(name=f'gen_data_d={d}', d=d, Nt=Nt)
 
-    samples = 20000
+    samples = 4000
     lower_bound = 0.0
     upper_bound = 1.0
 
@@ -48,7 +50,7 @@ if __name__ == '__main__':
     init_data = generate_samples(samples, d, lower_bound, upper_bound, oversample_zero=os_zero, oversample_ratio=os_ratio)
     print(f'Sampled {samples + os_zero * os_ratio * samples} initializations, solving MFG systems')
 
-    flow_data = generate_flows(init_data, cs_model)
+    flow_data = generate_flows(init_data, model)
 
     # Save data
     np.savez(f'data/quad_data_d={d}', init_data, flow_data)
