@@ -22,10 +22,14 @@ for variable in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
 os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
 os.environ.setdefault('MPLCONFIGDIR', str(Path(__file__).resolve().parents[1] / '.mplconfig'))
 os.environ.setdefault('XDG_CACHE_HOME', str(Path(__file__).resolve().parents[1] / '.cache'))
+os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR', str(Path(__file__).resolve().parents[1] / '.cache/torchinductor'))
+os.environ.setdefault('TRITON_CACHE_DIR', str(Path(__file__).resolve().parents[1] / '.cache/triton'))
+os.environ.setdefault('TORCHINDUCTOR_COMPILE_THREADS', '2')
 
 import numpy as np
 
 from running_cost.experiments.data import prepare_chunked_training_rows, write_json
+from running_cost.experiments.runtime import RunBudget, RuntimeLimitExceeded
 from running_cost.generation.generate_chunked_quad_data import assemble, check_chunk, chunk_path
 from running_cost.generation.generate_quad_data import generate_dataset, generate_flows, generate_samples
 from running_cost.utils.data import artifact_path, load_dataset, load_dataset_inputs, save_dataset
@@ -84,7 +88,8 @@ def configure_resources(args):
 
 def experiment_protocol(args, d):
     return {
-        'version': 1, 'd': d, 'training_samples': args.samples or DEFAULT_SAMPLES[d],
+        'version': 2, 'd': d, 'training_samples': args.samples or DEFAULT_SAMPLES[d],
+        'data_name': f'{args.data_name or args.name}_d{d}',
         'validation_samples': args.validation_samples, 'test_samples': args.test_samples,
         'width': args.width or DEFAULT_WIDTHS[d], 'depth': args.depth,
         'epochs': args.epochs, 'batch_size': args.batch_size,
@@ -96,11 +101,17 @@ def experiment_protocol(args, d):
         'time_sampling_seeds': {'train': 4100, 'validation': 4101},
         'training_seeds': args.seeds, 'chunk_size': args.chunk_size,
         'preprocessing': 'center_costs', 'optimizer': 'AdamW', 'weight_decay': .01,
-        'loss': 'SmoothL1(beta=1); summed for gradients, mean per scalar for reports',
+        'loss': 'SmoothL1(beta=1); sum * 256 / batch_rows for gradients; mean per scalar for reports',
+        'loss_reference_batch_size': 256,
         'scheduler': 'CosineAnnealingLR(T_max=epochs, eta_min=0)',
-        'device': args.device, 'precision': 'float32 training; float64 reference solver; TF32 disabled',
+        'device': args.device, 'precision': 'float32 weights; float64 reference solver; full float32 evaluation',
+        'training_matmul_precision': args.matmul_precision if args.device == 'cuda' else 'highest',
+        'compile_mode': args.compile_mode if args.device == 'cuda' else 'none',
+        'fused_optimizer': args.fused_optimizer and args.device == 'cuda',
+        'shuffle': 'CUDA permutation when rows are resident; otherwise CPU DataLoader',
         'deterministic_algorithms': True,
-        'network_selection': 'All final-epoch networks reported; lowest validation RMSE identifies one representative',
+        'network_selection': 'Per-seed best physical RMSE on fixed sampled validation times; '
+                             'lowest full-grid validation RMSE identifies one representative',
         'test_usage': 'Final evaluation only; no test-based model or epoch selection',
     }
 
@@ -119,7 +130,10 @@ def initialize_device(args):
                    'platform': platform.platform(), 'device': args.device,
                    'generation_device': args.generation_device,
                    'generation_batch_size': args.generation_batch_size,
-                   'training_data_device': args.training_data_device}
+                   'training_data_device': args.training_data_device,
+                   'compile_mode': args.compile_mode if args.device == 'cuda' else 'none',
+                   'training_matmul_precision': args.matmul_precision if args.device == 'cuda' else 'highest',
+                   'fused_optimizer': args.fused_optimizer and args.device == 'cuda'}
     if needs_cuda:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
@@ -343,7 +357,7 @@ def training_data_device(args, prepared):
     return 'cpu'
 
 
-def train_networks(name, protocol, args, guard):
+def train_networks(name, protocol, args, guard, budget=None):
     import torch
     from running_cost.train_quad_operator_time import sample_times
     from running_cost.utils.mfg_operator import MFGOperator
@@ -362,6 +376,7 @@ def train_networks(name, protocol, args, guard):
         print(f'{name}: all training seeds already complete', flush=True)
         return
     d, samples = protocol['d'], protocol['training_samples']
+    data_name = protocol['data_name']
     count = min(protocol['times_per_sample'], protocol['output_Nt'] + 1)
     count = protocol['output_Nt'] + 1 if count == 0 else count
     # Include temporary centering/normalization copies, tensors, and runtime overhead.
@@ -371,9 +386,9 @@ def train_networks(name, protocol, args, guard):
                           'Increase --max-rss-mib on a sufficiently large Pod, or reduce --samples.')
     guard.check('prepare sampled training rows', force=True)
     pool, sampled = prepare_chunked_training_rows(
-        name, samples, d, protocol['integration_Nt'], chunk_size=protocol['chunk_size'],
+        data_name, samples, d, protocol['integration_Nt'], chunk_size=protocol['chunk_size'],
         times_per_sample=protocol['times_per_sample'], memory_guard=guard, dtype=np.float32)
-    validation = load_dataset(f'data/{name}/validation.npz')
+    validation = load_dataset(f'data/{data_name}/validation.npz')
     sampled_validation = sample_times(validation[0], validation[1], T=1.,
                                       times_per_sample=protocol['times_per_sample'], seed=4101)
     prepared = sampled + tuple(array.astype(np.float32) for array in sampled_validation)
@@ -398,7 +413,7 @@ def train_networks(name, protocol, args, guard):
                                  'training': {'seed': seed, 'samples': samples,
                                               'epochs': protocol['epochs'],
                                               'times_per_sample': protocol['times_per_sample'],
-                                              'validation_dataset': f'data/{name}/validation.npz'}}
+                                              'validation_dataset': f'data/{data_name}/validation.npz'}}
         original_normalization = {key: getattr(operator, key).copy()
                                   for key in ('x_mean', 'x_scale', 'y_mean', 'y_scale')} if resume else None
         data_device = training_data_device(args, prepared)
@@ -406,7 +421,11 @@ def train_networks(name, protocol, args, guard):
         print(f'{name}, seed {seed}: preparing {len(prepared[0]):,} training rows; '
               f'training/validation tensors on {data_device} ({data_mib:.1f} MiB)', flush=True)
         operator.set_data(*prepared, batch_size=protocol['batch_size'], random_state=seed,
-                          resident_data=data_device == 'cuda')
+                          resident_data=data_device == 'cuda', device_shuffle=data_device == 'cuda')
+        operator.configure_training(compile_mode=protocol['compile_mode'],
+                                     fused_optimizer=protocol['fused_optimizer'],
+                                     precision=protocol['training_matmul_precision'],
+                                     loss_reference_batch_size=protocol['loss_reference_batch_size'])
         operator.metadata['training_runtime'] = {'data_device': data_device, 'sampled_data_mib': data_mib}
         if resume:
             for key, previous in original_normalization.items():
@@ -416,10 +435,13 @@ def train_networks(name, protocol, args, guard):
         previous_seconds = operator.metadata.get('training_seconds', 0.)
         started = time.perf_counter()
         last_epoch = started
+        epoch_times = []
         if args.device == 'cuda':
             torch.cuda.reset_peak_memory_stats()
 
         def record_batch(info, current):
+            if budget is not None:
+                budget.check('training')
             guard.check(f'train seed {seed} epoch {info["epoch"]} batch {info["batch"]}')
             info = dict(info, status='training', seed=seed, device=args.device, data_device=data_device)
             if args.device == 'cuda':
@@ -433,6 +455,7 @@ def train_networks(name, protocol, args, guard):
             nonlocal last_epoch
             guard.check(f'train seed {seed} epoch {epoch}')
             now = time.perf_counter()
+            epoch_times.append(now - last_epoch)
             current.metadata['training_seconds'] = previous_seconds + now - started
             # Save the first epoch too, so a new run need not wait 25 epochs for
             # its first recovery point. Reporting is independent of checkpointing.
@@ -446,14 +469,31 @@ def train_networks(name, protocol, args, guard):
                 'validation_loss': current.history['test_loss'][-1]})
             print(f'{name}, seed {seed}, epoch {epoch}/{protocol["epochs"]} complete: '
                   f'train={current.history["train_loss"][-1]:.6g}, '
-                  f'validation={current.history["test_loss"][-1]:.6g}, {now - last_epoch:.1f}s', flush=True)
+                  f'validation={current.history["test_loss"][-1]:.6g}, '
+                  f'validation RMSE={current.validation_rmse:.6g}, {now - last_epoch:.2f}s', flush=True)
+            if budget is not None:
+                future_seeds = len(protocol['training_seeds']) - len(rows) - 1
+                remaining_epochs = protocol['epochs'] - epoch + future_seeds * protocol['epochs']
+                extra_warmup = max(0., epoch_times[0] - np.median(epoch_times[1:] or epoch_times)) * future_seeds
+                try:
+                    projected = budget.forecast(epoch_times, remaining_epochs, extra_warmup)
+                except RuntimeLimitExceeded:
+                    save_checkpoint(current, resume_path, training=True)
+                    raise
+                if projected is not None and (len(epoch_times) == 6 or epoch % 25 == 0):
+                    print(f'{name}: projected total {projected/60:.1f}/{budget.limit/60:g} minutes '
+                          '(includes evaluation reserve and 15% margin)', flush=True)
             last_epoch = time.perf_counter()
 
         print(f'{name}: {"resuming" if resume else "training"} seed {seed}, '
               f'completed epochs={len(operator.history["train_loss"])}, '
               f'{len(operator.train_loader):,} batches/epoch', flush=True)
+        print(f'Execution: compile={protocol["compile_mode"]}, fused AdamW={protocol["fused_optimizer"]}, '
+              f'training matmul={protocol["training_matmul_precision"]}. '
+              'The first epoch includes compilation/warm-up; validation is full float32.', flush=True)
         operator.train(protocol['epochs'], progress=False, epoch_callback=record_epoch, resume=resume,
-                       batch_callback=record_batch, log_every_seconds=args.log_every_seconds)
+                       batch_callback=record_batch, log_every_seconds=args.log_every_seconds, select_best=True)
+        operator.select_best_model()
         predictions = predict_flows(operator, validation[0], batch_size=args.eval_batch_size)
         metrics = value_metrics(predictions, validation[1])
         operator.metadata['validation_metrics'] = metrics
@@ -463,6 +503,8 @@ def train_networks(name, protocol, args, guard):
                'preprocessing': 'center_costs', 'checkpoint': checkpoint,
                'parameters': sum(parameter.numel() for parameter in operator.model.parameters()),
                'training_seconds': operator.metadata['training_seconds'], 'validation': metrics,
+               'selected_epoch': operator.metadata['checkpoint_selection']['epoch'],
+               'selected_sampled_validation_rmse': operator.metadata['checkpoint_selection']['rmse'],
                'final_train_loss': operator.history['train_loss'][-1],
                'final_validation_loss': operator.history['test_loss'][-1],
                'gpu_peak_allocated_mib': torch.cuda.max_memory_allocated() / 1024**2 if args.device == 'cuda' else 0.}
@@ -487,7 +529,7 @@ def evaluate_networks(name, protocol, args, guard):
     evaluate_study(name, device=args.device, threads=args.threads,
                    eval_batch_size=args.eval_batch_size, memory_guard=guard)
     rows = json.loads(artifact_path(f'results/{name}/results.json').read_text())
-    _, truth, _, _ = load_dataset(f'data/{name}/test.npz')
+    _, truth, _, _ = load_dataset(f'data/{protocol["data_name"]}/test.npz')
     for row in rows:
         with np.load(artifact_path(f'results/{name}/{row["name"]}_predictions.npz'), allow_pickle=False) as data:
             row['test'].update(value_metrics(data['predictions'], truth))
@@ -549,8 +591,8 @@ def _run_dimension(args, d, environment=None):
                    training_data_device=args.training_data_device, log_every_seconds=args.log_every_seconds))
     guard = MemoryGuard(f'results/{name}/memory_{args.stage}.jsonl', max_rss_mib=args.max_rss_mib,
                         min_free_percent=args.min_free_percent, resume_free_percent=args.resume_free_percent)
-    guard.check('startup', force=True)
-    if args.stage in ('all', 'generate'):
+    if args.stage in ('all', 'generate') and args.data_name is None:
+        guard.check('generation startup', force=True)
         for split, samples in (('train_pool', protocol['training_samples']),
                                ('validation', protocol['validation_samples']), ('test', protocol['test_samples'])):
             prepare_split(name, protocol, split, samples, args.workers, guard,
@@ -558,15 +600,24 @@ def _run_dimension(args, d, environment=None):
         if args.generation_device == 'cuda':
             import torch
             torch.cuda.empty_cache()
-    if args.stage in ('all', 'train', 'evaluate'):
-        check_splits(name, protocol)
-    if args.stage in ('all', 'train'):
-        train_networks(name, protocol, args, guard)
-    if args.stage in ('all', 'evaluate'):
-        evaluate_networks(name, protocol, args, guard)
-    if args.stage in ('all', 'plot'):
-        plot_results(name, protocol)
-    guard.check('complete', force=True)
+    if args.stage == 'generate':
+        check_splits(protocol['data_name'], protocol)
+        guard.check('complete', force=True)
+    else:
+        print(f'{name}: {args.max_run_minutes:g}-minute limit for all seeds, evaluation and plotting; '
+              f'using data/{protocol["data_name"]}', flush=True)
+        with RunBudget(name, args.max_run_minutes, args.evaluation_reserve_minutes) as budget:
+            guard.check('startup', force=True)
+            if args.stage in ('all', 'train', 'evaluate'):
+                check_splits(protocol['data_name'], protocol)
+            if args.stage in ('all', 'train'):
+                train_networks(name, protocol, args, guard, budget)
+            if args.stage in ('all', 'evaluate'):
+                evaluate_networks(name, protocol, args, guard)
+            if args.stage in ('all', 'plot'):
+                plot_results(name, protocol)
+            guard.check('complete', force=True)
+            budget.check('completion')
     print(f'Completed {args.stage}: {artifact_path(f"results/{name}")}', flush=True)
 
 
@@ -585,19 +636,25 @@ def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--d', '--dimensions', type=int, nargs='+', choices=list(DEFAULT_SAMPLES),
                         default=list(DEFAULT_SAMPLES), dest='dimensions')
-    parser.add_argument('--name', default='gpu_h100', help='Run prefix; change it when changing the scientific protocol')
+    parser.add_argument('--name', default='gpu_h100_fast', help='Run prefix; change it when changing the scientific protocol')
+    parser.add_argument('--data-name', default=None,
+                        help='Existing dataset prefix, e.g. gpu_h100; reuse all splits/chunks without generation')
     parser.add_argument('--samples', type=int, default=None, help='Override the dimension-specific training count')
     parser.add_argument('--validation-samples', type=int, default=1024)
     parser.add_argument('--test-samples', type=int, default=1024)
     parser.add_argument('--width', type=int, default=None, help='Override the requested dimension-specific width')
     parser.add_argument('--depth', type=int, default=3)
-    parser.add_argument('--epochs', type=int, default=300)
-    parser.add_argument('--batch-size', type=int, default=256)
+    parser.add_argument('--epochs', type=int, default=600)
+    parser.add_argument('--batch-size', type=int, default=2048)
     parser.add_argument('--learning-rate', type=float, default=.002)
     parser.add_argument('--times-per-sample', type=int, default=16, help='0 means all saved times')
     parser.add_argument('--Nt', type=int, default=200, help='Integration and saved-grid time intervals')
     parser.add_argument('--seeds', type=int, nargs='+', default=[731, 732, 733, 734, 735])
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
+    parser.add_argument('--compile-mode', choices=['none', 'reduce-overhead', 'max-autotune'], default='reduce-overhead')
+    parser.add_argument('--fused-optimizer', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--matmul-precision', choices=['highest', 'high'], default='high',
+                        help='Training matmuls: high enables TF32; validation/inference always use highest')
     parser.add_argument('--training-data-device', choices=['auto', 'cpu', 'cuda'], default='auto',
                         help='Keep sampled rows on CUDA when they fit comfortably; cpu uses host DataLoader batches')
     parser.add_argument('--generation-device', choices=['cpu', 'cuda'], default='cpu',
@@ -608,10 +665,14 @@ def argument_parser():
                         help='CPU generation processes; default up to 8, limited by detected CPU/RAM allocation')
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--chunk-size', type=int, default=128)
-    parser.add_argument('--eval-batch-size', type=int, default=4096)
+    parser.add_argument('--eval-batch-size', type=int, default=8192)
     parser.add_argument('--checkpoint-every', type=int, default=25)
     parser.add_argument('--log-every-seconds', type=float, default=10.,
                         help='Minibatch progress interval; every epoch is also reported')
+    parser.add_argument('--max-run-minutes', type=float, default=60.,
+                        help='Cumulative per-dimension budget across resumes, including all seeds/evaluation; maximum 60')
+    parser.add_argument('--evaluation-reserve-minutes', type=float, default=10.,
+                        help='Reserve this much of the forecast budget for evaluation and plotting')
     parser.add_argument('--max-rss-mib', type=float, default=None,
                         help='Peak parent-process RAM guard; default 70%% of host/container RAM')
     parser.add_argument('--max-gpu-memory-mib', type=float, default=None,
@@ -632,13 +693,18 @@ def main(argv=None):
     memory_limits = [value for value in (args.max_rss_mib, args.max_gpu_memory_mib) if value is not None]
     if (min(counts) < 1 or args.times_per_sample < 0 or args.learning_rate <= 0 or args.log_every_seconds <= 0
             or not np.isfinite([args.learning_rate, args.min_free_percent, args.resume_free_percent,
-                               args.log_every_seconds] + memory_limits).all()
+                               args.log_every_seconds, args.max_run_minutes, args.evaluation_reserve_minutes] + memory_limits).all()
+            or not 0 < args.max_run_minutes <= 60
+            or not 0 <= args.evaluation_reserve_minutes < args.max_run_minutes
             or any(value <= 0 for value in memory_limits)
             or not 0 < args.min_free_percent < args.resume_free_percent < 100
             or len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0
             or len(set(args.dimensions)) != len(args.dimensions)
             or not args.name or Path(args.name).name != args.name or args.name in ('.', '..')):
         parser.error('Require valid positive counts, distinct seeds/dimensions, and a single-directory run name')
+    if args.data_name is not None and (not args.data_name or Path(args.data_name).name != args.data_name
+                                       or args.data_name in ('.', '..')):
+        parser.error('--data-name must be a single-directory dataset prefix')
     if args.training_data_device == 'cuda' and args.device != 'cuda':
         parser.error('--training-data-device cuda requires --device cuda')
     resources = configure_resources(args)

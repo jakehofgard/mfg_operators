@@ -1,4 +1,5 @@
 import time
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -11,30 +12,48 @@ from tqdm import trange
 from running_cost.utils.data import artifact_path
 
 
+@contextmanager
+def matmul_precision(device, precision):
+    previous = torch.get_float32_matmul_precision()
+    if device.type == 'cuda':
+        torch.set_float32_matmul_precision(precision)
+    try:
+        yield
+    finally:
+        if device.type == 'cuda':
+            torch.set_float32_matmul_precision(previous)
+
+
 class TensorBatchLoader:
     """Batch resident tensors without Python collation or per-batch transfers.
 
-    Use PyTorch's CPU sampler and iterator seed draw to retain the original
-    DataLoader order and epoch-boundary RNG state, including on resume.
+    Legacy mode retains the CPU DataLoader order and RNG state. Fast mode uses
+    a separate, checkpointed generator to shuffle on the resident device.
     """
-    def __init__(self, dataset, batch_size, shuffle=False, generator=None):
+    def __init__(self, dataset, batch_size, shuffle=False, generator=None, device_shuffle=False):
         if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
             raise ValueError('batch_size must be a positive integer')
         self.dataset = dataset
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.generator = generator
+        self.device_shuffle = device_shuffle
 
     def __len__(self):
         return (len(self.dataset) + self.batch_size - 1) // self.batch_size
 
     def __iter__(self):
         # DataLoader draws a base seed even with num_workers=0 and shuffle=False.
-        torch.empty((), dtype=torch.int64).random_(generator=self.generator)
+        if not self.device_shuffle:
+            torch.empty((), dtype=torch.int64).random_(generator=self.generator)
         indices = None
         if self.shuffle:
-            sampler = torch.utils.data.RandomSampler(self.dataset, generator=self.generator)
-            indices = torch.tensor(list(sampler), dtype=torch.int64).to(self.dataset.tensors[0].device)
+            if self.device_shuffle:
+                indices = torch.randperm(len(self.dataset), generator=self.generator,
+                                         device=self.dataset.tensors[0].device)
+            else:
+                sampler = torch.utils.data.RandomSampler(self.dataset, generator=self.generator)
+                indices = torch.tensor(list(sampler), dtype=torch.int64).to(self.dataset.tensors[0].device)
         for first in range(0, len(self.dataset), self.batch_size):
             stop = min(first + self.batch_size, len(self.dataset))
             if indices is None:
@@ -114,6 +133,46 @@ class MFGOperator:
         self.history = {'train_loss': [], 'test_loss': []}
         self.metadata = {}
         self.training_state = None
+        self.training_config = {'compile_mode': 'none', 'fused_optimizer': False,
+                                'matmul_precision': 'highest', 'loss_reference_batch_size': None}
+        self._compiled_loss = None
+        self.best_validation = None
+
+    def configure_training(self, compile_mode='none', fused_optimizer=False,
+                           precision='highest', loss_reference_batch_size=None):
+        """Configure a fresh/restored fit; inference always uses the original module."""
+        if compile_mode not in ('none', 'reduce-overhead', 'max-autotune') or precision not in ('highest', 'high'):
+            raise ValueError('Unknown compilation or matmul precision mode')
+        if loss_reference_batch_size is not None and loss_reference_batch_size <= 0:
+            raise ValueError('loss_reference_batch_size must be positive')
+        if self.optimizer.state:
+            raise ValueError('Configure acceleration before starting/resuming training')
+        if fused_optimizer:
+            if self.device.type != 'cuda' or type(self.optimizer) is not optim.AdamW:
+                raise ValueError('Fused training requires CUDA and AdamW')
+            self.optimizer = optim.AdamW(self.model.parameters(), lr=self.learning_rate,
+                                         weight_decay=self.optimizer.defaults['weight_decay'], fused=True)
+        self.training_config = {'compile_mode': compile_mode, 'fused_optimizer': fused_optimizer,
+                                'matmul_precision': precision,
+                                'loss_reference_batch_size': loss_reference_batch_size}
+        self._compiled_loss = None if compile_mode == 'none' else torch.compile(
+            self._training_loss, mode=compile_mode, dynamic=False)
+
+    def _training_loss(self, X, y):
+        loss = self.criterion(self.model(X), y)
+        reference = self.training_config['loss_reference_batch_size']
+        # Retain the old gradient scale at batch size 256, independently of the
+        # new batch size (and of a short final batch). Reports still use raw loss.
+        gradient_loss = loss if reference is None else loss * (reference / len(X))
+        return loss, gradient_loss
+
+    def select_best_model(self):
+        if self.best_validation is None:
+            raise ValueError('No validation checkpoint is available')
+        self.model.load_state_dict(self.best_validation['model_state_dict'])
+        self.metadata['checkpoint_selection'] = {key: self.best_validation[key] for key in ('epoch', 'rmse')}
+        # The optimizer in the final-epoch state no longer matches these weights.
+        self.training_state = None
 
     def _build_model(self):
         layers = []
@@ -145,7 +204,9 @@ class MFGOperator:
         return centered, offset
 
     def set_data(self, X_train, y_train, X_test, y_test, batch_size=64, random_state=42,
-                 resident_data=False):
+                 resident_data=False, device_shuffle=False):
+        if device_shuffle and not resident_data:
+            raise ValueError('Device shuffling requires resident tensors')
         arrays = [np.asarray(array, dtype=np.float32) for array in (X_train, y_train, X_test, y_test)]
         X_train, y_train, X_test, y_test = arrays
         for X, y in ((X_train, y_train), (X_test, y_test)):
@@ -172,9 +233,9 @@ class MFGOperator:
                 torch.tensor((y - self.y_mean) / self.y_scale,
                              device=self.device if resident_data else 'cpu'))
 
-        generator = torch.Generator().manual_seed(random_state)
+        generator = torch.Generator(device=self.device if device_shuffle else 'cpu').manual_seed(random_state)
         loader = TensorBatchLoader if resident_data else torch.utils.data.DataLoader
-        options = {} if resident_data else {'pin_memory': self.device.type == 'cuda'}
+        options = {'device_shuffle': device_shuffle} if resident_data else {'pin_memory': self.device.type == 'cuda'}
         self.train_loader = loader(
             dataset(X_train, y_train), batch_size=batch_size, shuffle=True, generator=generator,
             **options)
@@ -183,7 +244,13 @@ class MFGOperator:
             **options)
 
     def train(self, epochs, progress=True, epoch_callback=None, resume=False,
-              batch_callback=None, log_every_seconds=10.):
+              batch_callback=None, log_every_seconds=10., select_best=False):
+        with matmul_precision(self.device, self.training_config['matmul_precision']):
+            return self._train(epochs, progress, epoch_callback, resume,
+                               batch_callback, log_every_seconds, select_best)
+
+    def _train(self, epochs, progress, epoch_callback, resume,
+               batch_callback, log_every_seconds, select_best):
         if not isinstance(epochs, (int, np.integer)) or epochs < 1:
             raise ValueError('epochs must be a positive integer')
         if not np.isfinite(log_every_seconds) or log_every_seconds <= 0:
@@ -196,6 +263,9 @@ class MFGOperator:
                     or state['device_type'] != self.device.type
                     or state['training_rows'] != len(self.train_loader.dataset)
                     or state['batch_size'] != self.train_loader.batch_size
+                    or state.get('training_config', self.training_config) != self.training_config
+                    or state.get('device_shuffle', False) != getattr(self.train_loader, 'device_shuffle', False)
+                    or state.get('select_best', False) != select_best
                     or state['epoch'] != len(self.history['train_loss'])
                     or state['epoch'] != len(self.history['test_loss'])):
                 raise ValueError('Resume state does not match the training protocol')
@@ -209,7 +279,9 @@ class MFGOperator:
                     raise ValueError('Resume requires the same number of visible CUDA devices')
                 torch.cuda.set_rng_state_all(state['cuda_rng'])
             first_epoch = state['epoch']
+            self.best_validation = state.get('best_validation')
         t = trange(first_epoch, epochs, disable=not progress)
+        mark_step = getattr(getattr(torch, 'compiler', None), 'cudagraph_mark_step_begin', None)
         for epoch in t:
             self.model.train()
             cuda = self.device.type == 'cuda'
@@ -222,10 +294,12 @@ class MFGOperator:
                 batch_X = batch_X.to(self.device, non_blocking=self.device.type == 'cuda')
                 batch_y = batch_y.to(self.device, non_blocking=self.device.type == 'cuda')
                 self.optimizer.zero_grad()
-                loss = self.criterion(self.model(batch_X), batch_y)
+                if self._compiled_loss is not None and mark_step is not None:
+                    mark_step()
+                loss, gradient_loss = (self._compiled_loss or self._training_loss)(batch_X, batch_y)
                 if not cuda and not torch.isfinite(loss):
                     raise RuntimeError(f'Non-finite training loss at epoch {epoch + 1}')
-                loss.backward()
+                gradient_loss.backward()
                 self.optimizer.step()
                 rows += len(batch_X)
                 report = batch_callback is not None and (
@@ -255,10 +329,20 @@ class MFGOperator:
             test_loss = self.evaluate_test(verbose=False)
             self.history['train_loss'].append(train_loss)
             self.history['test_loss'].append(test_loss)
+            if select_best:
+                self.history.setdefault('validation_rmse', []).append(self.validation_rmse)
+                if self.best_validation is None or self.validation_rmse < self.best_validation['rmse']:
+                    self.best_validation = {
+                        'epoch': epoch + 1, 'rmse': self.validation_rmse,
+                        'model_state_dict': {key: value.detach().cpu().clone()
+                                             for key, value in self.model.state_dict().items()}}
             self.training_state = {
                 'epoch': epoch + 1, 'epochs': epochs, 'device_type': self.device.type,
                 'training_rows': len(self.train_loader.dataset),
                 'batch_size': self.train_loader.batch_size,
+                'training_config': self.training_config.copy(), 'select_best': select_best,
+                'device_shuffle': getattr(self.train_loader, 'device_shuffle', False),
+                'best_validation': self.best_validation,
                 'optimizer': self.optimizer.state_dict(),
                 'scheduler': scheduler.state_dict() if scheduler is not None else None,
                 'shuffle_rng': self.train_loader.generator.get_state(),
@@ -274,11 +358,16 @@ class MFGOperator:
         self.model.eval()
         cuda = self.device.type == 'cuda'
         total_loss = torch.zeros((), dtype=torch.float64, device=self.device) if cuda else 0.
-        with torch.no_grad():
+        accumulation_dtype = torch.float32 if self.device.type == 'mps' else torch.float64
+        squared_error = torch.zeros((), dtype=accumulation_dtype, device=self.device)
+        y_scale = torch.as_tensor(self.y_scale, device=self.device)
+        with torch.no_grad(), matmul_precision(self.device, 'highest'):
             for batch_X, batch_y in self.test_loader:
                 batch_X = batch_X.to(self.device, non_blocking=self.device.type == 'cuda')
                 batch_y = batch_y.to(self.device, non_blocking=self.device.type == 'cuda')
-                loss = self.criterion(self.model(batch_X), batch_y)
+                predictions = self.model(batch_X)
+                loss = self.criterion(predictions, batch_y)
+                squared_error.add_(((predictions - batch_y) * y_scale).square().sum(dtype=accumulation_dtype))
                 if cuda:
                     total_loss.add_(loss)
                 else:
@@ -286,7 +375,8 @@ class MFGOperator:
         if cuda:
             total_loss = total_loss.item()
         avg_loss = total_loss / (len(self.test_loader.dataset) * self.output_dim)
-        if not np.isfinite(avg_loss):
+        self.validation_rmse = float(np.sqrt(squared_error.item() / (len(self.test_loader.dataset) * self.output_dim)))
+        if not np.isfinite([avg_loss, self.validation_rmse]).all():
             raise RuntimeError('Non-finite validation loss')
         if verbose:
             units = 'physical targets' if self.preprocessing == 'none' else 'normalized targets'
@@ -303,7 +393,7 @@ class MFGOperator:
         X = X[None, :] if single else X
         result = np.empty((len(X), self.output_dim), dtype=np.float32)
         self.model.eval()
-        with torch.no_grad():
+        with torch.no_grad(), matmul_precision(self.device, 'highest'):
             for first in range(0, len(X), batch_size):
                 stop = min(first + batch_size, len(X))
                 batch, offset = self._cost_coordinates(np.asarray(X[first:stop], dtype=np.float32))

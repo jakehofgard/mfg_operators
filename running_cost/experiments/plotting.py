@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from utils.quadratic_model import QuadModel as PaperQuadModel
+from running_cost.experiments.data import dataset_name
 from running_cost.utils.data import artifact_path, load_dataset
 
 
@@ -54,7 +55,7 @@ def plot_value_sample(ax, times, truth, preds, quad_model):
 def plot_dimension(name):
     results = f'results/{name}'
     rows = json.loads(artifact_path(f'{results}/results.json').read_text())
-    init_data, values, populations, metadata = load_dataset(f'data/{name}/test.npz')
+    init_data, values, populations, metadata = load_dataset(f'data/{dataset_name(name)}/test.npz')
     d = metadata['model']['d']
     quad_model = PaperQuadModel(name, d=d, T=metadata['model']['T'], Nt=metadata['model']['Nt'])
     times = np.linspace(0, quad_model.T, quad_model.Nt + 1)
@@ -146,7 +147,7 @@ def plot_dimension(name):
 def plot_random_samples(name, samples=4, seed=20261110):
     """Appendix G layout, sampling the held-out test set without replacement."""
     results = f'results/{name}'
-    init_data, values, _, metadata = load_dataset(f'data/{name}/test.npz')
+    init_data, values, _, metadata = load_dataset(f'data/{dataset_name(name)}/test.npz')
     d = metadata['model']['d']
     if not 1 <= samples <= len(init_data):
         raise ValueError('Sample count must be between 1 and the test-set size')
@@ -174,7 +175,7 @@ def plot_random_samples(name, samples=4, seed=20261110):
         theta, c, b, mu_0 = np.split(init_data[index], 4)
         panels.append({'panel': i + 1, 'test_index': int(index), 'theta': theta.tolist(),
                        'c': c.tolist(), 'b': b.tolist(), 'mu_0': mu_0.tolist()})
-    parameters = {'dataset': f'data/{name}/test.npz', 'split': 'held-out test',
+    parameters = {'dataset': f'data/{dataset_name(name)}/test.npz', 'split': 'held-out test',
                   'selection': 'uniform without replacement, independent of prediction errors',
                   'random_seed': seed, 'seed_sequence': [seed, d],
                   'panel_order': 'left to right', 'panels': panels,

@@ -6,7 +6,7 @@ import time
 import numpy as np
 import torch
 
-from running_cost.experiments.data import write_json
+from running_cost.experiments.data import dataset_name, write_json
 from running_cost.utils.data import artifact_path, load_dataset, load_dataset_inputs
 from running_cost.utils.grids import integration_model_args
 from running_cost.utils.mfg_operator import MFGOperator
@@ -39,7 +39,7 @@ def value_metrics(predictions, truth):
 
 
 def evaluate_study(name, device='cuda', threads=2, eval_batch_size=4096, memory_guard=None):
-    results, data_dir = f'results/{name}', f'data/{name}'
+    results, data_dir = f'results/{name}', f'data/{dataset_name(name)}'
     torch.set_num_threads(threads)
     with artifact_path(f'{results}/training_results.json').open() as file:
         rows = json.load(file)

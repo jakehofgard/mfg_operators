@@ -15,6 +15,12 @@ def write_json(path, data):
     temporary.replace(path)
 
 
+def dataset_name(name):
+    """Training configurations can share an existing, immutable dataset pool."""
+    protocol = artifact_path(f'results/{name}/protocol.json')
+    return json.loads(protocol.read_text()).get('data_name', name) if protocol.exists() else name
+
+
 def prepare_chunked_training_rows(name, samples, d, Nt, chunk_size=128,
                                   times_per_sample=16, seed=4100, memory_guard=None,
                                   dtype=np.float64):
