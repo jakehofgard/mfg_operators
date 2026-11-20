@@ -18,11 +18,16 @@ def test_fast_defaults_and_invalid_runtime_limits():
     args = gpu_run.argument_parser().parse_args([])
     for d in (3, 4, 5, 10, 20):
         protocol = gpu_run.experiment_protocol(args, d)
-        assert protocol['batch_size'] == 2048 and protocol['epochs'] == 600
+        assert protocol['batch_size'] == (8192 if d == 20 else 2048) and protocol['epochs'] == 600
         assert protocol['fused_optimizer'] and protocol['compile_mode'] == 'reduce-overhead'
         assert protocol['training_matmul_precision'] == 'high'
         assert protocol['loss_reference_batch_size'] == 256
-    for options in (['--max-run-minutes', '61'], ['--max-run-minutes', 'nan'],
+    override = gpu_run.argument_parser().parse_args(['--d', '10', '20', '--batch-size', '4096', '--samples', '123'])
+    for d in override.dimensions:
+        protocol = gpu_run.experiment_protocol(override, d)
+        assert protocol['batch_size'] == 4096 and protocol['training_samples'] == 123
+    for options in (['--batch-size', '0'], ['--batch-size', '-1'],
+                    ['--max-run-minutes', '61'], ['--max-run-minutes', 'nan'],
                     ['--evaluation-reserve-minutes', '60'], ['--data-name', '../outside']):
         with pytest.raises(SystemExit):
             gpu_run.main(options)

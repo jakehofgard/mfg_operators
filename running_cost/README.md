@@ -15,7 +15,8 @@ python -B -u -m running_cost.experiments.gpu_run \
 ```
 
 Stop the old training process first. The fast protocol starts fresh fits; old
-checkpoints/results remain intact. Defaults are batch size 2,048, 600 epochs,
+checkpoints/results remain intact. Defaults are batch size 8,192 for d=20 and
+2,048 otherwise, 600 epochs,
 compiled CUDA training, fused AdamW, TF32, and a cumulative **60-minute limit per
 dimension for all five fits plus preparation, evaluation, and plotting**.
 Generation is timed separately. A measured forecast rejects a configuration
@@ -85,13 +86,13 @@ experiment verifies the workflow; its small sample count is not an accuracy test
 
 ## Full experiments
 
-| d | Training trajectories | Hidden width | Validation trajectories | Test trajectories |
-| --- | ---: | ---: | ---: | ---: |
-| 3 | 32,000 | 128 | 1,024 | 1,024 |
-| 4 | 32,000 | 128 | 1,024 | 1,024 |
-| 5 | 32,000 | 128 | 1,024 | 1,024 |
-| 10 | 64,000 | 512 | 1,024 | 1,024 |
-| 20 | 100,000 | 512 | 1,024 | 1,024 |
+| d | Training trajectories | Hidden width | Training batch size | Validation trajectories | Test trajectories |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 32,000 | 128 | 2,048 | 1,024 | 1,024 |
+| 4 | 32,000 | 128 | 2,048 | 1,024 | 1,024 |
+| 5 | 32,000 | 128 | 2,048 | 1,024 | 1,024 |
+| 10 | 64,000 | 512 | 2,048 | 1,024 | 1,024 |
+| 20 | 80,000 | 512 | 8,192 | 1,024 | 1,024 |
 
 Each command runs the complete experiment, including all five training seeds:
 
@@ -115,10 +116,30 @@ tail -f running_cost/results/gpu_h100_fast_all.log
 ```
 
 Run `python -B -m running_cost.experiments.gpu_run --help` for overrides.
-`--samples` and `--width` override the defaults for every requested dimension.
+`--samples`, `--width`, and `--batch-size` override the defaults for every requested dimension.
 Use `--data-name gpu_h100` to reuse earlier complete datasets for any of these
 dimensions. Dataset parameters, solver settings, counts, chunks, and split
 separation are checked. The source archives are never modified by this option.
+
+The revised d=20 setup uses 80,000 trajectories and batches of 8,192, matching
+the batch size found practical for the d=10 run. With 16 sampled times per
+trajectory this is 157 updates per epoch, compared with 125 for d=10 using
+64,000 trajectories and the same batch size. GPU acceleration, five seeds,
+width 512, three hidden layers, 600 epochs, and the one-hour budget remain in
+place. Actual d=20 runtime is checked on the Pod; these update counts do not
+guarantee the same elapsed time or accuracy.
+
+Use a new run name if a previous d=20 run used the old 100,000-trajectory budget:
+
+```sh
+python -B -u -m running_cost.experiments.gpu_run \
+  --d 20 --name gpu_h100_fast_80k --generation-device cuda
+```
+
+This generates the new 80,000-trajectory pool, trains all five networks, and
+evaluates/plots them. Existing-data reuse requires a matching 80,000-trajectory
+pool; an old 100,000-trajectory pool is not automatically truncated. To rerun
+d=10 with the practical batch size, pass `--batch-size 8192` explicitly.
 
 ## Model and training protocol
 
@@ -139,7 +160,7 @@ Unconverged reference solutions are rejected. Dataset seeds are
 3100/3101/3102 for training/validation/test; parameter overlap is checked.
 
 The network maps `[theta,c,b,mu_0,t]` to `u(t)`. Defaults are three ReLU hidden
-layers, 600 epochs, batch size 2,048, AdamW with learning rate `0.002` and weight
+layers, 600 epochs, the dimension-specific batch size above, AdamW with learning rate `0.002` and weight
 decay `0.01`, and cosine scheduling. Smooth L1 loss uses beta 1. The gradient
 objective is `sum(loss) * 256 / batch_rows`: this matches the previous gradient
 scale at batch size 256, independently of the new batch size or a short final
@@ -207,7 +228,7 @@ uses one CUDA process. `--device` continues to control network training/inferenc
 The runner defaults to `--training-data-device auto`: normalized training and
 validation rows are copied to CUDA once per fit when they fit comfortably within
 the GPU limit. Batches are indexed on the GPU. For the default d=10 budget, these
-tensors occupy about 202 MiB combined (199 MiB training); for d=20, about 623 MiB.
+tensors occupy about 202 MiB combined (199 MiB training); for d=20, about 499 MiB.
 This avoids CPU collation and CPU-to-GPU copies on every training batch. The
 fast runner also creates its shuffle permutations directly on CUDA, with a
 separate seeded generator whose state is checkpointed. This changes sample order
@@ -364,7 +385,7 @@ Validate a checkpoint on additional unseen samples with:
 
 ```sh
 python -B -m running_cost.validate_quad_operator \
-  --model models/gpu_h100_fast_d20/n100000_w512_seed731_center_costs.pt \
+  --model models/gpu_h100_fast_d20/n80000_w512_seed731_center_costs.pt \
   --device cuda --samples 100 --seed 98765 \
   --output results/gpu_h100_fast_d20/fresh_validation.npz \
   --plot results/gpu_h100_fast_d20/fresh_validation.png

@@ -38,8 +38,9 @@ from running_cost.utils.memory_guard import MemoryGuard, memory_capacity_mib
 from running_cost.utils.quadratic_model import QuadModel
 
 
-DEFAULT_SAMPLES = {3: 32000, 4: 32000, 5: 32000, 10: 64000, 20: 100000}
+DEFAULT_SAMPLES = {3: 32000, 4: 32000, 5: 32000, 10: 64000, 20: 80000}
 DEFAULT_WIDTHS = {3: 128, 4: 128, 5: 128, 10: 512, 20: 512}
+DEFAULT_BATCH_SIZES = {3: 2048, 4: 2048, 5: 2048, 10: 2048, 20: 8192}
 
 
 def cpu_capacity(cgroup_root='/sys/fs/cgroup'):
@@ -92,7 +93,8 @@ def experiment_protocol(args, d):
         'data_name': f'{args.data_name or args.name}_d{d}',
         'validation_samples': args.validation_samples, 'test_samples': args.test_samples,
         'width': args.width or DEFAULT_WIDTHS[d], 'depth': args.depth,
-        'epochs': args.epochs, 'batch_size': args.batch_size,
+        'epochs': args.epochs,
+        'batch_size': args.batch_size if args.batch_size is not None else DEFAULT_BATCH_SIZES[d],
         'learning_rate': args.learning_rate, 'times_per_sample': args.times_per_sample,
         'integration_Nt': choose_integration_Nt(d, Nt=args.Nt), 'output_Nt': args.Nt,
         'T': 1., 'theta_bounds': [0., 10.], 'c_bounds': [0., 10.], 'b_bounds': [2., 10.],
@@ -645,7 +647,8 @@ def argument_parser():
     parser.add_argument('--width', type=int, default=None, help='Override the requested dimension-specific width')
     parser.add_argument('--depth', type=int, default=3)
     parser.add_argument('--epochs', type=int, default=600)
-    parser.add_argument('--batch-size', type=int, default=2048)
+    parser.add_argument('--batch-size', type=int, default=None,
+                        help='Override training batch size; defaults to 8192 for d=20 and 2048 otherwise')
     parser.add_argument('--learning-rate', type=float, default=.002)
     parser.add_argument('--times-per-sample', type=int, default=16, help='0 means all saved times')
     parser.add_argument('--Nt', type=int, default=200, help='Integration and saved-grid time intervals')
@@ -686,10 +689,10 @@ def argument_parser():
 def main(argv=None):
     parser = argument_parser()
     args = parser.parse_args(argv)
-    counts = [args.validation_samples, args.test_samples, args.depth, args.epochs, args.batch_size,
+    counts = [args.validation_samples, args.test_samples, args.depth, args.epochs,
               args.Nt, args.threads, args.chunk_size, args.eval_batch_size, args.checkpoint_every,
               args.generation_batch_size]
-    counts += [value for value in (args.samples, args.width, args.workers) if value is not None]
+    counts += [value for value in (args.samples, args.width, args.workers, args.batch_size) if value is not None]
     memory_limits = [value for value in (args.max_rss_mib, args.max_gpu_memory_mib) if value is not None]
     if (min(counts) < 1 or args.times_per_sample < 0 or args.learning_rate <= 0 or args.log_every_seconds <= 0
             or not np.isfinite([args.learning_rate, args.min_free_percent, args.resume_free_percent,

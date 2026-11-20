@@ -52,7 +52,7 @@ class RunBudget:
             raise RuntimeLimitExceeded(
                 f'Measured {steady:.3f}s/epoch projects {predicted/60:.1f} minutes for this run, '
                 f'including the evaluation reserve; limit is {self.limit/60:g} minutes. '
-                'Stopping early, with a completed-epoch checkpoint. Try --batch-size 4096 '
+                'Stopping early, with a completed-epoch checkpoint. Try a larger --batch-size '
                 'or a smaller --width with a new --name and the same --data-name. '
                 'Epochs, samples and seeds have not been silently reduced.')
         return predicted

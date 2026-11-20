@@ -153,7 +153,7 @@ def test_gpu_allocation_cap_keeps_headroom(monkeypatch, cap, fraction):
 def test_requested_gpu_defaults_and_fail_fast(monkeypatch):
     args = gpu_run.argument_parser().parse_args([])
     expected = {3: (32000, 128), 4: (32000, 128), 5: (32000, 128),
-                10: (64000, 512), 20: (100000, 512)}
+                10: (64000, 512), 20: (80000, 512)}
     for d, (samples, width) in expected.items():
         protocol = gpu_run.experiment_protocol(args, d)
         assert (protocol['training_samples'], protocol['width']) == (samples, width)
