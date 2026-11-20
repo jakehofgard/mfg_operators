@@ -1,3 +1,5 @@
+import time
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -7,6 +9,38 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from tqdm import trange
 
 from running_cost.utils.data import artifact_path
+
+
+class TensorBatchLoader:
+    """Batch resident tensors without Python collation or per-batch transfers.
+
+    Use PyTorch's CPU sampler and iterator seed draw to retain the original
+    DataLoader order and epoch-boundary RNG state, including on resume.
+    """
+    def __init__(self, dataset, batch_size, shuffle=False, generator=None):
+        if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
+            raise ValueError('batch_size must be a positive integer')
+        self.dataset = dataset
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.generator = generator
+
+    def __len__(self):
+        return (len(self.dataset) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        # DataLoader draws a base seed even with num_workers=0 and shuffle=False.
+        torch.empty((), dtype=torch.int64).random_(generator=self.generator)
+        indices = None
+        if self.shuffle:
+            sampler = torch.utils.data.RandomSampler(self.dataset, generator=self.generator)
+            indices = torch.tensor(list(sampler), dtype=torch.int64).to(self.dataset.tensors[0].device)
+        for first in range(0, len(self.dataset), self.batch_size):
+            stop = min(first + self.batch_size, len(self.dataset))
+            if indices is None:
+                yield tuple(tensor[first:stop] for tensor in self.dataset.tensors)
+            else:
+                yield tuple(tensor.index_select(0, indices[first:stop]) for tensor in self.dataset.tensors)
 
 
 class ResidualBlock(nn.Module):
@@ -110,7 +144,8 @@ class MFGOperator:
         centered[..., d:2*d] -= c_mean
         return centered, offset
 
-    def set_data(self, X_train, y_train, X_test, y_test, batch_size=64, random_state=42):
+    def set_data(self, X_train, y_train, X_test, y_test, batch_size=64, random_state=42,
+                 resident_data=False):
         arrays = [np.asarray(array, dtype=np.float32) for array in (X_train, y_train, X_test, y_test)]
         X_train, y_train, X_test, y_test = arrays
         for X, y in ((X_train, y_train), (X_test, y_test)):
@@ -132,20 +167,27 @@ class MFGOperator:
 
         def dataset(X, y):
             return torch.utils.data.TensorDataset(
-                torch.tensor((X - self.x_mean) / self.x_scale),
-                torch.tensor((y - self.y_mean) / self.y_scale))
+                torch.tensor((X - self.x_mean) / self.x_scale,
+                             device=self.device if resident_data else 'cpu'),
+                torch.tensor((y - self.y_mean) / self.y_scale,
+                             device=self.device if resident_data else 'cpu'))
 
         generator = torch.Generator().manual_seed(random_state)
-        self.train_loader = torch.utils.data.DataLoader(
+        loader = TensorBatchLoader if resident_data else torch.utils.data.DataLoader
+        options = {} if resident_data else {'pin_memory': self.device.type == 'cuda'}
+        self.train_loader = loader(
             dataset(X_train, y_train), batch_size=batch_size, shuffle=True, generator=generator,
-            pin_memory=self.device.type == 'cuda')
-        self.test_loader = torch.utils.data.DataLoader(
+            **options)
+        self.test_loader = loader(
             dataset(X_test, y_test), batch_size=batch_size, shuffle=False,
-            pin_memory=self.device.type == 'cuda')
+            **options)
 
-    def train(self, epochs, progress=True, epoch_callback=None, resume=False):
+    def train(self, epochs, progress=True, epoch_callback=None, resume=False,
+              batch_callback=None, log_every_seconds=10.):
         if not isinstance(epochs, (int, np.integer)) or epochs < 1:
             raise ValueError('epochs must be a positive integer')
+        if not np.isfinite(log_every_seconds) or log_every_seconds <= 0:
+            raise ValueError('log_every_seconds must be positive and finite')
         scheduler = self.scheduler(self.optimizer, T_max=epochs) if self.scheduler else None
         first_epoch = 0
         if resume:
@@ -170,20 +212,46 @@ class MFGOperator:
         t = trange(first_epoch, epochs, disable=not progress)
         for epoch in t:
             self.model.train()
-            total_loss = 0.0
-            for batch_X, batch_y in self.train_loader:
+            cuda = self.device.type == 'cuda'
+            # Match Python's double-precision accumulation without synchronizing
+            # CUDA for every loss.item() or isfinite(loss) conditional.
+            total_loss = torch.zeros((), dtype=torch.float64, device=self.device) if cuda else 0.
+            epoch_started = last_report = time.perf_counter()
+            rows = 0
+            for batch, (batch_X, batch_y) in enumerate(self.train_loader, start=1):
                 batch_X = batch_X.to(self.device, non_blocking=self.device.type == 'cuda')
                 batch_y = batch_y.to(self.device, non_blocking=self.device.type == 'cuda')
                 self.optimizer.zero_grad()
                 loss = self.criterion(self.model(batch_X), batch_y)
-                if not torch.isfinite(loss):
+                if not cuda and not torch.isfinite(loss):
                     raise RuntimeError(f'Non-finite training loss at epoch {epoch + 1}')
                 loss.backward()
                 self.optimizer.step()
-                total_loss += loss.item()
+                rows += len(batch_X)
+                report = batch_callback is not None and (
+                    batch == 1 or batch == len(self.train_loader)
+                    or time.perf_counter() - last_report >= log_every_seconds)
+                if cuda:
+                    total_loss.add_(loss.detach())
+                    # Bounded checks still reject non-finite runs before any
+                    # epoch checkpoint. Progress reports synchronize here too.
+                    if report or batch == 1 or batch % 100 == 0 or batch == len(self.train_loader):
+                        loss_value = total_loss.item()
+                        if not np.isfinite(loss_value):
+                            raise RuntimeError(f'Non-finite training loss at epoch {epoch + 1}, batch {batch}')
+                else:
+                    total_loss += loss.item()
+                    loss_value = total_loss
+                if report:
+                    batch_callback({'epoch': epoch + 1, 'epochs': epochs,
+                                    'batch': batch, 'batches': len(self.train_loader),
+                                    'rows': rows, 'training_rows': len(self.train_loader.dataset),
+                                    'train_loss': loss_value / (rows * self.output_dim),
+                                    'epoch_seconds': time.perf_counter() - epoch_started}, self)
+                    last_report = time.perf_counter()
             if scheduler is not None:
                 scheduler.step()
-            train_loss = total_loss / (len(self.train_loader.dataset) * self.output_dim)
+            train_loss = loss_value / (len(self.train_loader.dataset) * self.output_dim)
             test_loss = self.evaluate_test(verbose=False)
             self.history['train_loss'].append(train_loss)
             self.history['test_loss'].append(test_loss)
@@ -204,12 +272,19 @@ class MFGOperator:
 
     def evaluate_test(self, verbose=True):
         self.model.eval()
-        total_loss = 0.0
+        cuda = self.device.type == 'cuda'
+        total_loss = torch.zeros((), dtype=torch.float64, device=self.device) if cuda else 0.
         with torch.no_grad():
             for batch_X, batch_y in self.test_loader:
                 batch_X = batch_X.to(self.device, non_blocking=self.device.type == 'cuda')
                 batch_y = batch_y.to(self.device, non_blocking=self.device.type == 'cuda')
-                total_loss += self.criterion(self.model(batch_X), batch_y).item()
+                loss = self.criterion(self.model(batch_X), batch_y)
+                if cuda:
+                    total_loss.add_(loss)
+                else:
+                    total_loss += loss.item()
+        if cuda:
+            total_loss = total_loss.item()
         avg_loss = total_loss / (len(self.test_loader.dataset) * self.output_dim)
         if not np.isfinite(avg_loss):
             raise RuntimeError('Non-finite validation loss')

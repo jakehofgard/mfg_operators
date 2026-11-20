@@ -164,20 +164,34 @@ def test_requested_gpu_defaults_and_fail_fast(monkeypatch):
 
 
 @pytest.mark.parametrize('d', [3, 4, 5, 10, 20])
-def test_small_complete_gpu_runner_on_cpu(tmp_path, monkeypatch, d):
+def test_small_complete_gpu_runner_on_cpu(tmp_path, monkeypatch, capsys, d):
     monkeypatch.setattr(data_module, 'ROOT', tmp_path)
     monkeypatch.setattr(gpu_run, 'memory_capacity_mib', lambda: 8192.)
     monkeypatch.setattr(memory_guard, 'memory_snapshot', lambda: {
         'peak_process_rss_mib': 200., 'system_memory_free_percent': 70.})
     plots = []
     monkeypatch.setattr(gpu_run, 'plot_results', lambda name, protocol: plots.append(name))
+    saves = []
+    original_save = gpu_run.save_checkpoint
+
+    def record_save(operator, path, training=False):
+        if training:
+            saves.append(len(operator.history['train_loss']))
+        original_save(operator, path, training=training)
+
+    monkeypatch.setattr(gpu_run, 'save_checkpoint', record_save)
     arguments = ['--d', str(d), '--name', 'tiny', '--device', 'cpu', '--workers', '1',
                  '--samples', '6', '--validation-samples', '4', '--test-samples', '4',
                  '--Nt', '80', '--times-per-sample', '4', '--chunk-size', '3',
-                 '--epochs', '2', '--checkpoint-every', '1', '--seeds', '731', '732', '--threads', '1']
+                 '--epochs', '3', '--checkpoint-every', '25', '--seeds', '731', '732', '--threads', '1']
     gpu_run.main(arguments)
+    output = capsys.readouterr().out
+    assert 'epoch 1/3: batch 1/1' in output
+    assert 'epoch 2/3 complete:' in output
+    assert saves == [1, 3, 1, 3]  # First/final checkpoints; epoch 2 still reports.
     name = f'tiny_d{d}'
     result_dir = tmp_path / 'results' / name
+    assert json.loads((result_dir / 'progress.json').read_text())['status'] == 'seed_complete'
     rows = json.loads((result_dir / 'results.json').read_text())
     assert len(rows) == 2 and all(row['width'] == gpu_run.DEFAULT_WIDTHS[d] for row in rows)
     assert all(row['test']['mass_error'] < 1e-12 for row in rows)
@@ -197,7 +211,7 @@ def test_small_complete_gpu_runner_on_cpu(tmp_path, monkeypatch, d):
     assert before == [(tmp_path / row['checkpoint']).read_bytes() for row in rows]
     assert plots == [name]
     with pytest.raises(ValueError, match='different protocol'):
-        gpu_run.main(arguments + ['--epochs', '3'])
+        gpu_run.main(arguments + ['--epochs', '4'])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA hardware is not available')
@@ -210,17 +224,18 @@ def test_gpu_runner_cuda_and_resume(tmp_path, monkeypatch):
     original_train = MFGOperator.train
     interrupted = False
 
-    def stop_once(operator, epochs, progress=True, epoch_callback=None, resume=False):
+    def stop_once(operator, epochs, progress=True, epoch_callback=None, resume=False, **kwargs):
         def callback(epoch, current):
             nonlocal interrupted
             epoch_callback(epoch, current)
             if not interrupted:
                 interrupted = True
                 raise InterruptedError('simulated GPU interruption')
-        return original_train(operator, epochs, progress, callback, resume=resume)
+        return original_train(operator, epochs, progress, callback, resume=resume, **kwargs)
 
     monkeypatch.setattr(MFGOperator, 'train', stop_once)
     arguments = ['--d', '20', '--name', 'cuda', '--device', 'cuda', '--workers', '1',
+                 '--generation-device', 'cuda', '--generation-batch-size', '4',
                  '--samples', '6', '--validation-samples', '4', '--test-samples', '4',
                  '--Nt', '80', '--times-per-sample', '4', '--chunk-size', '3',
                  '--epochs', '2', '--checkpoint-every', '1', '--seeds', '731', '--threads', '1']

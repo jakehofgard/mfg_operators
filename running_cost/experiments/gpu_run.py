@@ -6,6 +6,7 @@ All artifacts stay inside running_cost. Repeating the same command resumes it.
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 import gc
+from itertools import islice
 import json
 import multiprocessing
 import os
@@ -106,15 +107,20 @@ def experiment_protocol(args, d):
 
 def initialize_device(args):
     import torch
-    if args.device == 'cuda' and not torch.cuda.is_available():
+    needs_cuda = args.device == 'cuda' or (args.stage in ('all', 'generate') and args.generation_device == 'cuda')
+    if needs_cuda and not torch.cuda.is_available():
         raise RuntimeError('CUDA is unavailable. Install CUDA-enabled PyTorch on the GPU Pod. '
-                           'Use --stage generate for CPU-only data generation, or --device cpu for a small smoke test.')
+                           'Use --stage generate --generation-device cpu for CPU generation, '
+                           'or --device cpu --generation-device cpu for a small smoke test.')
     torch.set_num_threads(args.threads)
     torch.use_deterministic_algorithms(True)
     environment = {'python': platform.python_version(), 'numpy': np.__version__,
                    'torch': str(torch.__version__), 'cuda_runtime': torch.version.cuda,
-                   'platform': platform.platform(), 'device': args.device}
-    if args.device == 'cuda':
+                   'platform': platform.platform(), 'device': args.device,
+                   'generation_device': args.generation_device,
+                   'generation_batch_size': args.generation_batch_size,
+                   'training_data_device': args.training_data_device}
+    if needs_cuda:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
         total = torch.cuda.get_device_properties(0).total_memory
@@ -127,18 +133,72 @@ def initialize_device(args):
     return environment
 
 
-def generate_chunk(path, inputs, metadata):
-    """A worker owns one bounded chunk and writes it atomically."""
-    model = QuadModel('gpu_data', **integration_model_args(metadata))
-    values, populations = generate_flows(inputs, model, **metadata['solver'], progress=False)
+def save_chunk(path, inputs, values, populations, metadata, provenance):
     target = artifact_path(path, write=True)
     temporary = target.with_name(target.stem + '.pending.npz')
     save_dataset(temporary, inputs, values, populations, metadata)
     temporary.replace(target)
+    # Keep runtime provenance separate from the scientific dataset schema, so
+    # CPU and GPU chunks with the same solver settings can resume one another.
+    write_json(target.with_suffix('.generation.json'), provenance)
+
+
+def generate_chunk(path, inputs, metadata):
+    """A worker owns one bounded chunk and writes it atomically."""
+    model = QuadModel('gpu_data', **integration_model_args(metadata))
+    values, populations = generate_flows(inputs, model, **metadata['solver'], progress=False)
+    save_chunk(path, inputs, values, populations, metadata,
+               {'backend': 'numpy_cpu', 'dtype': 'float64', 'numpy': np.__version__, 'samples': len(inputs)})
     return len(inputs)
 
 
-def prepare_split(name, protocol, split, samples, workers, guard):
+def generate_chunk_batch(jobs, guard, batch_size=2048, verify_cpu=True,
+                         max_gpu_memory_mib=None, device='cuda'):
+    """Solve several disk chunks together, then save each with its original name."""
+    import torch
+    from running_cost.generation.generate_gpu_quad_data import generate_flows_batched
+    inputs = np.concatenate([job[1] for job in jobs])
+    metadata = jobs[0][2]
+    if any(job[2] != metadata for job in jobs):
+        raise ValueError('Batched generation requires common solver metadata')
+    model = QuadModel('gpu_data', **integration_model_args(metadata))
+    started = time.perf_counter()
+    values, populations, info = generate_flows_batched(
+        inputs, model, **metadata['solver'], device=device, batch_size=batch_size,
+        output_Nt=metadata['model']['Nt'], memory_guard=guard,
+        max_gpu_memory_mib=max_gpu_memory_mib, return_diagnostics=True)
+    solve_seconds = time.perf_counter() - started
+    comparison = None
+    if verify_cpu:
+        indices = np.linspace(0, len(inputs)-1, min(3, len(inputs)), dtype=int)
+        reference_values, reference_mus = generate_flows(
+            inputs[indices], model, **metadata['solver'], progress=False, output_Nt=metadata['model']['Nt'])
+        value_error = float(np.max(np.abs(values[indices] - reference_values)))
+        population_error = float(np.max(np.abs(populations[indices] - reference_mus)))
+        tolerance = max(1e-10, 5 * metadata['solver']['tol'])
+        if max(value_error, population_error) > tolerance:
+            raise RuntimeError(f'Batched/NumPy reference disagreement: values={value_error:.3e}, '
+                               f'populations={population_error:.3e}, tolerance={tolerance:.3e}')
+        comparison = {'batch_indices': indices.tolist(), 'value_max_error': value_error,
+                      'population_max_error': population_error, 'tolerance': tolerance}
+        print(f'Batched/CPU reference check: value error {value_error:.3e}, '
+              f'population error {population_error:.3e}', flush=True)
+    started = time.perf_counter()
+    first = 0
+    for path, parameters, _ in jobs:
+        stop = first + len(parameters)
+        guard.check(f'save GPU chunk {Path(path).name}')
+        save_chunk(path, parameters, values[first:stop], populations[first:stop], metadata,
+                   {'backend': f'torch_{device}_batched', 'dtype': 'float64', 'torch': str(torch.__version__),
+                    'samples': len(parameters), 'batch_size': batch_size,
+                    'iterations': info['iterations'][first:stop], 'residuals': info['residuals'][first:stop],
+                    'batch_cpu_comparison': comparison})
+        first = stop
+    return len(inputs), solve_seconds, time.perf_counter() - started
+
+
+def prepare_split(name, protocol, split, samples, workers, guard, generation_device='cpu',
+                   generation_batch_size=2048, max_gpu_memory_mib=None):
     seed = protocol['data_seeds'][split]
     d, Nt = protocol['d'], protocol['integration_Nt']
     inputs = generate_samples(samples, d, 0., 10., 0., 10., 2., 10., seed=seed)
@@ -175,7 +235,25 @@ def prepare_split(name, protocol, split, samples, workers, guard):
                 yield str(path), inputs[first:stop].copy(), metadata
 
     jobs = iter(missing())
-    if workers == 1:
+    if generation_device == 'cuda':
+        # A single CUDA process owns a larger batch; disk chunks and row ordering
+        # stay unchanged, including when some chunks were completed on CPU.
+        chunks_per_batch = max(1, generation_batch_size // protocol['chunk_size'])
+        first_batch = True
+        while True:
+            batch = list(islice(jobs, chunks_per_batch))
+            if not batch:
+                break
+            generated, solve_seconds, save_seconds = generate_chunk_batch(
+                batch, guard, generation_batch_size, verify_cpu=first_batch,
+                max_gpu_memory_mib=max_gpu_memory_mib)
+            first_batch = False
+            completed += generated
+            print(f'{name}: {split} {completed}/{samples}; CUDA batch {generated}, '
+                  f'solve {solve_seconds:.1f}s ({generated / max(solve_seconds, 1e-9):.1f} samples/s), '
+                  f'save {save_seconds:.1f}s; total {time.perf_counter()-started:.1f}s', flush=True)
+            del batch
+    elif workers == 1:
         for job in jobs:
             completed += generate_chunk(*job)
             print(f'{name}: {split} {completed}/{samples}; {time.perf_counter()-started:.1f}s', flush=True)
@@ -241,6 +319,30 @@ def save_selection(name, rows):
                                                'reason': 'Lowest full-grid validation RMSE; test set not used.'})
 
 
+def training_data_device(args, prepared):
+    """Use resident CUDA rows only with ample room for the network and optimizer."""
+    import torch
+    if args.training_data_device == 'cpu' or args.device != 'cuda':
+        if args.training_data_device == 'cuda':
+            raise ValueError('CUDA training data requires --device cuda')
+        return 'cpu'
+    free, _ = torch.cuda.mem_get_info()
+    allocated = torch.cuda.memory_allocated()
+    cached = max(0, torch.cuda.memory_reserved() - allocated)
+    capacity = args.max_gpu_memory_mib * 1024**2
+    headroom = max(0, min(free + cached, capacity - allocated))
+    # Include the once-per-epoch int64 permutation; reserve at least 75% of
+    # available space for model/optimizer/activations and other GPU workloads.
+    needed = sum(array.nbytes for array in prepared) + len(prepared[0]) * 8
+    if needed <= .25 * headroom:
+        return 'cuda'
+    if args.training_data_device == 'cuda':
+        raise MemoryError('Sampled rows exceed the resident-data memory allowance. '
+                          'Use --training-data-device cpu, or increase --max-gpu-memory-mib.')
+    print('Sampled rows exceed the resident-data memory allowance; using CPU batches.', flush=True)
+    return 'cpu'
+
+
 def train_networks(name, protocol, args, guard):
     import torch
     from running_cost.train_quad_operator_time import sample_times
@@ -299,7 +401,13 @@ def train_networks(name, protocol, args, guard):
                                               'validation_dataset': f'data/{name}/validation.npz'}}
         original_normalization = {key: getattr(operator, key).copy()
                                   for key in ('x_mean', 'x_scale', 'y_mean', 'y_scale')} if resume else None
-        operator.set_data(*prepared, batch_size=protocol['batch_size'], random_state=seed)
+        data_device = training_data_device(args, prepared)
+        data_mib = sum(array.nbytes for array in prepared) / 1024**2
+        print(f'{name}, seed {seed}: preparing {len(prepared[0]):,} training rows; '
+              f'training/validation tensors on {data_device} ({data_mib:.1f} MiB)', flush=True)
+        operator.set_data(*prepared, batch_size=protocol['batch_size'], random_state=seed,
+                          resident_data=data_device == 'cuda')
+        operator.metadata['training_runtime'] = {'data_device': data_device, 'sampled_data_mib': data_mib}
         if resume:
             for key, previous in original_normalization.items():
                 if not np.array_equal(previous, getattr(operator, key)):
@@ -307,22 +415,45 @@ def train_networks(name, protocol, args, guard):
         guard.check(f'train {label}', force=True)
         previous_seconds = operator.metadata.get('training_seconds', 0.)
         started = time.perf_counter()
+        last_epoch = started
         if args.device == 'cuda':
             torch.cuda.reset_peak_memory_stats()
 
+        def record_batch(info, current):
+            guard.check(f'train seed {seed} epoch {info["epoch"]} batch {info["batch"]}')
+            info = dict(info, status='training', seed=seed, device=args.device, data_device=data_device)
+            if args.device == 'cuda':
+                info['gpu_allocated_mib'] = torch.cuda.memory_allocated() / 1024**2
+            write_json(f'{results}/progress.json', info)
+            print(f'{name}, seed {seed}, epoch {info["epoch"]}/{protocol["epochs"]}: '
+                  f'batch {info["batch"]}/{info["batches"]}, '
+                  f'train={info["train_loss"]:.6g}, {info["epoch_seconds"]:.1f}s elapsed', flush=True)
+
         def record_epoch(epoch, current):
+            nonlocal last_epoch
             guard.check(f'train seed {seed} epoch {epoch}')
-            if epoch % args.checkpoint_every == 0 or epoch == protocol['epochs']:
-                current.metadata['training_seconds'] = previous_seconds + time.perf_counter() - started
+            now = time.perf_counter()
+            current.metadata['training_seconds'] = previous_seconds + now - started
+            # Save the first epoch too, so a new run need not wait 25 epochs for
+            # its first recovery point. Reporting is independent of checkpointing.
+            if epoch == 1 or epoch % args.checkpoint_every == 0 or epoch == protocol['epochs']:
                 save_checkpoint(current, resume_path, training=True)
-                write_json(f'{results}/{label}_history.json', current.history)
-                print(f'{name}, seed {seed}, epoch {epoch}/{protocol["epochs"]}: '
-                      f'train={current.history["train_loss"][-1]:.6g}, '
-                      f'validation={current.history["test_loss"][-1]:.6g}', flush=True)
+            write_json(f'{results}/{label}_history.json', current.history)
+            write_json(f'{results}/progress.json', {
+                'status': 'epoch_complete', 'seed': seed, 'epoch': epoch, 'epochs': protocol['epochs'],
+                'device': args.device, 'data_device': data_device, 'epoch_seconds': now - last_epoch,
+                'train_loss': current.history['train_loss'][-1],
+                'validation_loss': current.history['test_loss'][-1]})
+            print(f'{name}, seed {seed}, epoch {epoch}/{protocol["epochs"]} complete: '
+                  f'train={current.history["train_loss"][-1]:.6g}, '
+                  f'validation={current.history["test_loss"][-1]:.6g}, {now - last_epoch:.1f}s', flush=True)
+            last_epoch = time.perf_counter()
 
         print(f'{name}: {"resuming" if resume else "training"} seed {seed}, '
-              f'completed epochs={len(operator.history["train_loss"])}', flush=True)
-        operator.train(protocol['epochs'], progress=False, epoch_callback=record_epoch, resume=resume)
+              f'completed epochs={len(operator.history["train_loss"])}, '
+              f'{len(operator.train_loader):,} batches/epoch', flush=True)
+        operator.train(protocol['epochs'], progress=False, epoch_callback=record_epoch, resume=resume,
+                       batch_callback=record_batch, log_every_seconds=args.log_every_seconds)
         predictions = predict_flows(operator, validation[0], batch_size=args.eval_batch_size)
         metrics = value_metrics(predictions, validation[1])
         operator.metadata['validation_metrics'] = metrics
@@ -337,6 +468,8 @@ def train_networks(name, protocol, args, guard):
                'gpu_peak_allocated_mib': torch.cuda.max_memory_allocated() / 1024**2 if args.device == 'cuda' else 0.}
         rows.append(row)
         write_json(f'{results}/training_results.json', rows)
+        write_json(f'{results}/progress.json', {'status': 'seed_complete', 'seed': seed,
+                                               'epoch': protocol['epochs'], 'validation': metrics})
         print(f'{name}, seed {seed}: validation RMSE={metrics["u_rmse"]:.6g}, '
               f'maximum pointwise relative error={metrics["u_max_relative_percent"]:.3f}%', flush=True)
         del operator, predictions
@@ -411,14 +544,20 @@ def _run_dimension(args, d, environment=None):
     if environment is not None:
         write_json(f'results/{name}/environment.json', dict(environment, workers=args.workers,
                    threads=args.threads, max_rss_mib=args.max_rss_mib,
-                   max_gpu_memory_mib=args.max_gpu_memory_mib))
+                   max_gpu_memory_mib=args.max_gpu_memory_mib,
+                   generation_device=args.generation_device, generation_batch_size=args.generation_batch_size,
+                   training_data_device=args.training_data_device, log_every_seconds=args.log_every_seconds))
     guard = MemoryGuard(f'results/{name}/memory_{args.stage}.jsonl', max_rss_mib=args.max_rss_mib,
                         min_free_percent=args.min_free_percent, resume_free_percent=args.resume_free_percent)
     guard.check('startup', force=True)
     if args.stage in ('all', 'generate'):
         for split, samples in (('train_pool', protocol['training_samples']),
                                ('validation', protocol['validation_samples']), ('test', protocol['test_samples'])):
-            prepare_split(name, protocol, split, samples, args.workers, guard)
+            prepare_split(name, protocol, split, samples, args.workers, guard,
+                           args.generation_device, args.generation_batch_size, args.max_gpu_memory_mib)
+        if args.generation_device == 'cuda':
+            import torch
+            torch.cuda.empty_cache()
     if args.stage in ('all', 'train', 'evaluate'):
         check_splits(name, protocol)
     if args.stage in ('all', 'train'):
@@ -459,12 +598,20 @@ def argument_parser():
     parser.add_argument('--Nt', type=int, default=200, help='Integration and saved-grid time intervals')
     parser.add_argument('--seeds', type=int, nargs='+', default=[731, 732, 733, 734, 735])
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
+    parser.add_argument('--training-data-device', choices=['auto', 'cpu', 'cuda'], default='auto',
+                        help='Keep sampled rows on CUDA when they fit comfortably; cpu uses host DataLoader batches')
+    parser.add_argument('--generation-device', choices=['cpu', 'cuda'], default='cpu',
+                        help='Reference-solver backend; cuda batches trajectories in float64')
+    parser.add_argument('--generation-batch-size', type=int, default=2048,
+                        help='Maximum trajectories per batched GPU solve; independent of disk chunk size')
     parser.add_argument('--workers', type=int, default=None,
                         help='CPU generation processes; default up to 8, limited by detected CPU/RAM allocation')
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--chunk-size', type=int, default=128)
     parser.add_argument('--eval-batch-size', type=int, default=4096)
     parser.add_argument('--checkpoint-every', type=int, default=25)
+    parser.add_argument('--log-every-seconds', type=float, default=10.,
+                        help='Minibatch progress interval; every epoch is also reported')
     parser.add_argument('--max-rss-mib', type=float, default=None,
                         help='Peak parent-process RAM guard; default 70%% of host/container RAM')
     parser.add_argument('--max-gpu-memory-mib', type=float, default=None,
@@ -479,20 +626,25 @@ def main(argv=None):
     parser = argument_parser()
     args = parser.parse_args(argv)
     counts = [args.validation_samples, args.test_samples, args.depth, args.epochs, args.batch_size,
-              args.Nt, args.threads, args.chunk_size, args.eval_batch_size, args.checkpoint_every]
+              args.Nt, args.threads, args.chunk_size, args.eval_batch_size, args.checkpoint_every,
+              args.generation_batch_size]
     counts += [value for value in (args.samples, args.width, args.workers) if value is not None]
     memory_limits = [value for value in (args.max_rss_mib, args.max_gpu_memory_mib) if value is not None]
-    if (min(counts) < 1 or args.times_per_sample < 0 or args.learning_rate <= 0
-            or not np.isfinite([args.learning_rate, args.min_free_percent, args.resume_free_percent] + memory_limits).all()
+    if (min(counts) < 1 or args.times_per_sample < 0 or args.learning_rate <= 0 or args.log_every_seconds <= 0
+            or not np.isfinite([args.learning_rate, args.min_free_percent, args.resume_free_percent,
+                               args.log_every_seconds] + memory_limits).all()
             or any(value <= 0 for value in memory_limits)
             or not 0 < args.min_free_percent < args.resume_free_percent < 100
             or len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0
             or len(set(args.dimensions)) != len(args.dimensions)
             or not args.name or Path(args.name).name != args.name or args.name in ('.', '..')):
         parser.error('Require valid positive counts, distinct seeds/dimensions, and a single-directory run name')
+    if args.training_data_device == 'cuda' and args.device != 'cuda':
+        parser.error('--training-data-device cuda requires --device cuda')
     resources = configure_resources(args)
     # Fail before expensive CPU generation if an all-in-one GPU run lacks CUDA.
-    environment = initialize_device(args) if args.stage in ('all', 'train', 'evaluate') else {}
+    needs_device = args.stage in ('all', 'train', 'evaluate') or (args.stage == 'generate' and args.generation_device == 'cuda')
+    environment = initialize_device(args) if needs_device else {}
     environment.update(resources)
     for d in args.dimensions:
         run_dimension(args, d, environment)

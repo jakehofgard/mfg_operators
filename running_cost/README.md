@@ -13,7 +13,7 @@ Run every command below from the **repository root**.
 | `experiments/data.py` | Bounded training-data preparation and JSON output |
 | `experiments/evaluation.py` | Whole-test-set value and population metrics |
 | `experiments/plotting.py` | Paper-style figures and cross-dimension summaries |
-| `generation/` | CPU reference solver sampling and chunked archive generation |
+| `generation/` | NumPy and batched float64 CUDA reference solvers; chunked archives |
 | `utils/` | Quadratic model, neural network, preprocessing, grids, and memory safeguards |
 | `train_quad_operator_time.py` | Time sampling and standalone training API |
 | `validate_quad_operator.py` | Checkpoint inference and fresh-sample validation |
@@ -56,6 +56,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -B -m pytest running_cost/tests -q
 
 python -B -u -m running_cost.experiments.gpu_run \
   --d 3 4 5 10 20 --name h100_smoke \
+  --generation-device cuda --generation-batch-size 512 \
   --samples 32 --validation-samples 8 --test-samples 8 \
   --epochs 2 --seeds 731 --checkpoint-every 1 --workers 2
 ```
@@ -77,11 +78,11 @@ experiment verifies the workflow; its small sample count is not an accuracy test
 Each command runs the complete experiment, including all five training seeds:
 
 ```sh
-python -B -u -m running_cost.experiments.gpu_run --d 3
-python -B -u -m running_cost.experiments.gpu_run --d 4
-python -B -u -m running_cost.experiments.gpu_run --d 5
-python -B -u -m running_cost.experiments.gpu_run --d 10
-python -B -u -m running_cost.experiments.gpu_run --d 20
+python -B -u -m running_cost.experiments.gpu_run --d 3 --generation-device cuda
+python -B -u -m running_cost.experiments.gpu_run --d 4 --generation-device cuda
+python -B -u -m running_cost.experiments.gpu_run --d 5 --generation-device cuda
+python -B -u -m running_cost.experiments.gpu_run --d 10 --generation-device cuda
+python -B -u -m running_cost.experiments.gpu_run --d 20 --generation-device cuda
 ```
 
 Run them sequentially. Alternatively, run all dimensions in the background so
@@ -90,7 +91,8 @@ an SSH disconnect does not interrupt the job:
 ```sh
 mkdir -p running_cost/results
 nohup python -B -u -m running_cost.experiments.gpu_run \
-  --d 3 4 5 10 20 > running_cost/results/gpu_h100_all.log 2>&1 &
+  --d 3 4 5 10 20 --generation-device cuda \
+  > running_cost/results/gpu_h100_all.log 2>&1 &
 tail -f running_cost/results/gpu_h100_all.log
 ```
 
@@ -133,14 +135,99 @@ representative checkpoint; test data are not used for model or epoch selection.
 Errors are measured against the saved numerical reference grid. These budgets
 are starting experiments, not established accuracy guarantees.
 
+## Accelerating generation on the GPU
+
+`--generation-device cuda` runs many independent MFG trajectories together on
+one GPU. The default `--generation-batch-size 2048` is independent of the
+128-trajectory disk chunk size. Time steps and Picard iterations retain their
+original order; trajectories and states are parallelized. Reference arithmetic
+remains float64, and each trajectory freezes at its own first converged iterate,
+using the same undamped residual, tolerance, relaxation, and initial guess as
+the NumPy solver. This changes how the reference equations are computed, not
+their discretization or the learning method. No additional packages are needed.
+
+The first new GPU batch in each split is checked against up to three NumPy
+reference solves before saving. New chunks have `.generation.json` sidecars
+recording the backend, precision, and GPU convergence diagnostics. Older chunks
+without sidecars remain valid and are reused. GPU and CPU results can differ
+by floating-point roundoff; bitwise equality across devices is not assumed.
+
+To switch an interrupted CPU run, first stop its driver so it releases the run
+lock, push/pull the updated source, and repeat the **same command and run name**
+with `--generation-device cuda` added. For the default d=10 run:
+
+```sh
+python -B -u -m running_cost.experiments.gpu_run \
+  --d 10 --generation-device cuda --generation-batch-size 2048
+```
+
+Keep existing scientific overrides such as `--epochs`, `--samples`, and `--Nt`.
+Completed CPU chunks and completed fits are retained. The GPU solver groups
+missing chunks into batches and saves them under the original filenames. GPU
+batch size and generation device are runtime settings and can change on resume;
+changing `--chunk-size` still requires a new run name.
+
+Progress reports separate solver time/throughput from chunk-writing time.
+Archive compression/assembly remains on CPU and disk. For an H100, try GPU
+batch sizes 4096 or 8192 if throughput is low and memory headroom permits; reduce
+the batch size if GPU memory is insufficient. Actual H100 throughput must be
+measured on the Pod. `--workers` controls only the NumPy backend; GPU generation
+uses one CUDA process. `--device` continues to control network training/inference.
+
+## Training throughput and progress
+
+The runner defaults to `--training-data-device auto`: normalized training and
+validation rows are copied to CUDA once per fit when they fit comfortably within
+the GPU limit. Batches are indexed on the GPU. For the default d=10 budget, these
+tensors occupy about 202 MiB combined (199 MiB training); for d=20, about 623 MiB.
+This avoids CPU collation and CPU-to-GPU copies on every training batch. The
+original CPU shuffle sampler is retained, so minibatch order and checkpoint RNG
+states agree with the previous loader. Precision, batch size, loss, and optimizer
+settings are unchanged. GPU loss totals are accumulated in float64, with finite
+checks on the first batch, every 100 batches, at progress reports, and at the end
+of an epoch; invalid losses abort before an epoch checkpoint is written.
+
+`--training-data-device cuda` explicitly requests this mode and checks its memory
+allowance; `--training-data-device cpu` retains host DataLoader batches. Automatic
+placement falls back to CPU if tensors plus shuffle indices exceed 25% of available
+GPU headroom within the configured allocator cap, leaving room for training.
+
+Previously, `completed epochs=0` could be followed by silence until epoch 25.
+The default d=10 run has 4,000 minibatches per epoch: that was 100,000 updates
+before another progress line. The runner now reports the first/last minibatch,
+approximately every `--log-every-seconds 10` seconds during training, and every
+completed epoch with training/validation losses and elapsed time. The latest
+status is also written to `results/gpu_h100_d10/progress.json`. Memory guards run
+at these progress boundaries and still print an explicit `Pausing` message if
+headroom is low. Checkpoint frequency no longer controls reporting frequency.
+
+For an existing d=10 run with completed datasets, stop its old driver, push/pull
+the source update, and resume using the same run name and scientific settings:
+
+```sh
+python -B -u -m running_cost.experiments.gpu_run \
+  --d 10 --training-data-device cuda --checkpoint-every 5
+```
+
+This reuses the generated datasets, resumes from the last saved epoch, and runs
+training, evaluation, and plotting. Preserve any original `--epochs`, `--samples`,
+or other scientific overrides. Work after the last saved checkpoint is repeated;
+the old driver did not save its first checkpoint until epoch 25. The updated
+driver also saves epoch 1. With the command above, it then saves every five epochs
+and at the final epoch. The hardware-specific throughput and CUDA tests must be
+verified on the Pod; CPU tests verify batch order, training results, and recovery.
+
 ## Memory limits and resuming
 
-Generation stays on the CPU and automatically uses up to eight workers, limited
-by detected CPU affinity/container quotas and a one-GiB-per-worker RAM planning
-allowance. Each worker owns at most one 128-trajectory chunk. Completed chunks
-are reused, and archives are assembled without loading all trajectories at once.
+Without `--generation-device cuda`, generation uses the existing NumPy backend
+with up to eight CPU workers, limited by detected CPU affinity/container quotas
+and a one-GiB-per-worker RAM planning allowance. Each CPU worker owns at most one
+128-trajectory chunk. Completed chunks are reused by either backend, and
+archives are assembled without loading all trajectories at once.
 Training reads one chunk at a time to construct float32 sampled rows, which then
-remain in host memory. Keep both chunks and assembled archives for resuming.
+remain in host memory for reuse across seeds. Each fit normally keeps its
+normalized rows on the GPU as described above. Keep both chunks and assembled
+archives for resuming.
 
 The parent-process RSS guard defaults to 70% of detected host/container RAM.
 System/container headroom checks pause below 10% and resume at 15%; clean
@@ -156,18 +243,21 @@ at least 16 assigned CPU cores. Explicit GPU limits remain capped at 80%.
 If RAM-capacity queries are restricted, supply `--max-rss-mib` explicitly.
 Effective resources are logged at startup and saved in `environment.json`.
 
-Checkpoints are saved atomically every 25 epochs and at the last epoch, including
+Checkpoints are saved atomically at epoch 1, every 25 epochs, and at the last epoch, including
 optimizer, scheduler, shuffle RNG, CPU/CUDA RNG, and loss history. **Rerun the
 same command to resume and skip completed fits.** An interrupted epoch can be
 repeated. Retain the same software environment and visible GPU count for
 reproducibility. A run lock prevents concurrent writers for the same dimension.
 Changing scientific settings requires a new `--name`; worker counts, memory
-limits, and checkpoint frequency can change when resuming.
+limits, training-data placement, progress interval, and checkpoint frequency
+can change when resuming.
 
 Individual stages are `--stage generate`, `train`, `evaluate`, and `plot`.
-Generation and plotting do not require CUDA. CPU generation can use
-`--stage generate` with the default intended training device `cuda`, followed
-by transfer of the complete generated dataset directory to the Pod.
+Plotting and NumPy generation do not require CUDA. CPU generation can use
+`--stage generate --generation-device cpu` with the default intended training
+device `cuda`, followed by transfer of the complete generated dataset directory
+to the Pod. GPU generation also enforces the configured CUDA allocation limit,
+including when it runs as a separate `--stage generate` command.
 
 ## Outputs and fresh-sample inference
 
@@ -175,7 +265,7 @@ For dimension `d`, the default paths are:
 
 - `data/gpu_h100_d{d}/`: training, validation, and test datasets plus chunks.
 - `models/gpu_h100_d{d}/`: five inference checkpoints and resumable `_last.pt` files.
-- `results/gpu_h100_d{d}/`: protocol, environment, memory logs, loss histories,
+- `results/gpu_h100_d{d}/`: protocol, environment, memory logs, current progress, loss histories,
   per-network metrics, predictions, JSON/CSV summaries, and PDF/PNG figures.
 
 These paths are relative to `running_cost`. `summary.json` reports the mean,
